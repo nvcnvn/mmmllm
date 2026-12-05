@@ -9,6 +9,6 @@ free=$(memory_pressure | tail -1 | grep -o '[0-9]*%' | tr -d %)
 echo "$(date +%T) start $r free $free%" >> $L/chain.log
 if (( free < 45 )); then echo "$(date +%T) abort $r: free $free%" >> $L/chain.log; exit 1; fi
 rm -rf $DST
-CONVERT_LIMIT_GB=30 /usr/bin/time -l /Volumes/T5/Codes/mllm/.venv/bin/python $D/convert.py $SRC $DST $r > $L/convert_$r.log 2>&1
+CONVERT_LIMIT_GB=30 /usr/bin/time -l /Users/nvcnvn/Codes/mllm/.venv/bin/python $D/convert.py $SRC $DST $r > $L/convert_$r.log 2>&1
 rc=$?
 echo "$(date +%T) end $r rc=$rc $(grep '^done' $L/convert_$r.log)" >> $L/chain.log

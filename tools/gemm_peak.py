@@ -1,6 +1,6 @@
 """GPU matmul ceiling for roofline.py's FLOPS knob: MLX bf16 GEMM and 4-bit qmm (group 64) at prefill shapes.
 
-/Volumes/T5/Codes/mllm/.venv/bin/python tools/gemm_peak.py
+/Users/nvcnvn/Codes/mllm/.venv/bin/python tools/gemm_peak.py
 """
 import time
 
