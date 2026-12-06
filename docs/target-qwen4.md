@@ -31,7 +31,16 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
 
 ## 0. Setup and reference
 - [x] Download `mlx-community/Qwen4-35B-A3B-4bit` (2026-12-06, 30 GB).
-- [ ] Checkpoint layout. **Check:** mlx-lm's `Model.sanitize` leaves the checkpoint's key set unchanged. That tells us whether our loader must handle n-gram row shards, a split block inject, or norms stored as `w` instead of `1 + w` (`qwen4_exp/checkpoint.py`). Write the answer here.
+- [x] Checkpoint layout. **Check:** mlx-lm's `Model.sanitize` leaves the checkpoint's key set unchanged. That tells us whether our loader must handle n-gram row shards, a split block inject, or norms stored as `w` instead of `1 + w` (`qwen4_exp/checkpoint.py`).
+
+  **Answer (2026-12-06):** the 2604 keys and their values come through `sanitize` unchanged; the checkpoint is already in mlx-lm's layout. The loader reads it as stored:
+  - norms already hold `1 + w` (means 0.92–1.30);
+  - the n-gram tables are split per head, `[10000019, 16]` uint32 (4-bit);
+  - there are no hash constants, shards or block inject, so the constants are checked against mlx-lm's rebuild only;
+  - the experts are stacked as `mlp.switch_mlp.*` [256, out, in];
+  - conv weights are [C, K, 1];
+  - only `mlp.gate` (the router) is unquantized, while even `shared_expert_gate` (1 row) is 4-bit;
+  - 333 `model.vision_tower.*` keys pass through `sanitize` untouched, and the loader must skip them.
 - [ ] `py/dump_qwen4_ref.py`: load layers 0–3, `embed_tokens`, `hyper_connection_mixer` and `lm_head` lazily (as `fp16_range.py` does). Run mlx-lm's own modules in fp32 on these inputs:
   - a 600-token prompt as 1 chunk + 3 decode steps;
   - the same prompt as 2 chunks, so state carries across chunks;
@@ -49,7 +58,18 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   - the mixer output, and the top-64 logits + logsumexp.
 
   **Check:** two runs are byte-identical, and the whole script runs in under a minute.
-- [ ] `py/dump_qwen4_fp32.py`: stream all 40 layers one at a time (the `fp16_range.py` loop) to get the top-64 logits + logsumexp of an fp32 forward and of mlx-lm's bf16 forward. Use the 3 chat prompts plus their 64 greedy tokens taken from mlx-lm, and an 8k-token prompt. These files set the whole-model bars in group 7. **Check:** the bf16-vs-fp32 numbers for the 1024-token prompt of `fp16_range.py` come out the same (KL 1.77e-2, top-1 95.3%).
+
+  **Done (2026-12-06):** files A/B/C/D + meta.json, 735 MB, in 42 s, and byte-identical across two runs. The key list is in the script's docstring. The venv's mlx-lm indexer returns a dense key mask, so `sel_mask` is that mask rather than `(tok, valid)`. Cross-checks:
+  - B's second chunk equals A's tokens 300–599 (cos 1.0000000), and the states after both chunks match;
+  - C selects at most 2051 keys per query (2048 + the partial block);
+  - the n-gram rows stay inside their table sizes.
+- [x] `py/dump_qwen4_fp32.py`: stream all 40 layers one at a time (the `fp16_range.py` loop) to get the top-64 logits + logsumexp of an fp32 forward and of mlx-lm's bf16 forward. These files set the whole-model bars in group 7. **Check:** the bf16-vs-fp32 numbers for the 1024-token prompt of `fp16_range.py` come out the same (KL 1.77e-2, top-1 95.3%).
+
+  **Done (2026-12-06), with two changes.**
+  - **Teacher-forced, not greedy.** Getting mlx-lm's greedy tokens needs the whole 30 GB resident, which doesn't fit beside the other sessions. Greedy runs of two implementations also stop being comparable at the first different token. So the sequences are fixed: each chat prompt with a written answer, `p1024`, and `long4k`.
+  - **4k, not 8k.** The fp32 dense-masked attention at 8k doesn't fit the 16 GB request.
+
+  It takes 73 s. `p1024` matches `fp16_range.py` exactly (1.77e-2, max 0.366, top-1 0.9531). Results are in `fp32_ref.safetensors` and `fp32_bars.json`. The checkpoint's template adds a system turn, "Reasoning effort is set to high.", by default.
 
 ## 1. Spec and weights
 - [ ] `ModelSpec` gets the Qwen4 fields:
@@ -142,7 +162,7 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
 
   **Check:** a lane test with the 4-layer stack: the rows the CPU filled for each step equal the rows for the tokens the GPU picked. Print the wait per step in µs (p50 / p99), with a cold and a warm page cache.
 - [ ] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
-- [ ] **Chat template:** still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
+- [ ] **Chat template:** by default the template adds a system turn, "Reasoning effort is set to high." It's still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
 - [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
 
 ## 6. ANE prefill
@@ -158,9 +178,19 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
 - [ ] **Decode with an ANE prefill running alongside:** **Check:** decode tok/s of a running request while another request's 16k-token prefill runs, ANE split vs GPU-only prefill (the 27B went from 3.3 to 12.1 tok/s).
 
 ## 7. Integration (last, heavy: `res run` + the shared heavy lock)
-- [ ] **Bars:** from item 0.4's files: mlx-lm bf16 vs fp32 KL and top-1 on the 3 chat prompts and the 8k prompt. **Check:** the numbers are written here, and the bars are KL ≤ 1.3× those, top-1 ≥ mlx-lm's − 1 point.
-- [ ] **Short context, GPU path:** the 3 chat prompts × 64 tokens, at B = 1 and B = 8, compared with the fp32 logits. **Check:** meets the bars.
-- [ ] **Long context:** an 8k prompt and a 32k prompt, so the indexer selects in both prefill and decode. **Check:** meets the bars over 64 decode tokens.
+- [x] **Bars** (item 0.4, teacher-forced, mlx-lm bf16 vs fp32, full-vocabulary KL / top-64 + bucket KL):
+
+  | sequence | tokens | mean KL | top-64 KL | max KL | top-1 | **bar: KL ≤** | **bar: top-1 ≥** |
+  |---|---|---|---|---|---|---|---|
+  | chat0 | 184 | 6.88e-2 | 6.30e-2 | 1.10 | 0.891 | 8.9e-2 | 0.881 |
+  | chat1 | 98 | 6.41e-2 | 5.68e-2 | 0.71 | 0.867 | 8.3e-2 | 0.857 |
+  | chat2 | 180 | 1.75e-2 | 1.61e-2 | 0.24 | 0.928 | 2.3e-2 | 0.918 |
+  | p1024 | 1024 | 1.77e-2 | 1.54e-2 | 0.37 | 0.953 | 2.3e-2 | 0.943 |
+  | long4k | 4096 | 9.86e-3 | 8.85e-3 | 0.68 | 0.964 | 1.3e-2 | 0.954 |
+
+  The C++ side computes the top-64 + bucket KL from `ids` / `logits` / `lse` (as `tests/test_batch.mm` does), and its bar is 1.3× that column. Comparing like this needs the engine to return logits for every position of a forced token sequence: prefill with all-position logits, or decode with forced tokens. That comes before item 7.2.
+- [ ] **Short context, GPU path:** chat0..2 and p1024 teacher-forced, decoded at B = 1 and B = 8, compared with the fp32 logits. **Check:** meets the bars.
+- [ ] **Long context:** long4k (the indexer selects past 2048 tokens), prefilled in 1024-token chunks, then its last 64 positions decoded with forced tokens. **Check:** meets the bars. For 32k there is no fp32 reference (memory), so 32k checks top-1 against mlx-lm's bf16 instead and reports the KL, without a bar.
 - [ ] **ANE prefill:** the same prompts with `--prefill ane`. **Check:** meets the bars, and the speed-up from item 6.4 holds with all 40 layers.
 - [ ] **Speed and memory:** prefill S = 1024 (GPU-only and ANE), decode B = 1 / 8, and decode at 32k and 128k tokens of context, against mlx-lm. Measure GPU-resident memory with the n-gram tables on the CPU. **Check:** a table in `reports/mlx-lm baseline.md`. Any op below ~70% of its roofline bound gets a note.
 - [ ] **Serve:** a multi-turn chat with thinking on, and 8 concurrent requests. **Check:** the `test_server` flows pass with the 35B, and turn 3's TTFT uses the prefix cache.
