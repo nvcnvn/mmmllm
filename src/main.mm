@@ -169,9 +169,12 @@ void GpuOpsTest::bench_multiply(const std::string& name, const QuantizedWeights&
 // Norms: their activations stay in cache in a real step too, so no rotation
 void GpuOpsTest::bench_norms(int rows) {
     const int value_heads = model.linear_value_heads, value_dim = model.linear_value_dim;
-    double time = gpu_seconds([&](int) { ops.normalize(full_layer.attention_norm, {input}, {output}, rows, model.hidden); });
-    print_row("rms_norm", std::to_string(rows) + " x " + std::to_string(model.hidden), time,
-              2.0 * rows * model.hidden * ELEM, 0, CACHED_NOTE);
+    double time;
+    if (full_layer.attention_norm.buffer) {  // Qwen4 has none (its hyper-connections norm the streams)
+        time = gpu_seconds([&](int) { ops.normalize(full_layer.attention_norm, {input}, {output}, rows, model.hidden); });
+        print_row("rms_norm", std::to_string(rows) + " x " + std::to_string(model.hidden), time,
+                  2.0 * rows * model.hidden * ELEM, 0, CACHED_NOTE);
+    }
     time = gpu_seconds([&](int) {
         ops.normalize_and_gate(linear_layer.output_norm, {input}, {ws.output_gate}, {output}, rows * value_heads, value_dim);
     });
@@ -348,6 +351,7 @@ void GpuOpsTest::bench_ops(const std::string& model_name) {
     // projections, deduplicated by shape (names as in the model file)
     std::vector<std::pair<std::string, QuantizedWeights>> projections;
     auto add_projection = [&](const char* name, const QuantizedWeights& weights) {
+        if (!weights.out_size) return;  // not in this model (Qwen4: no dense MLP)
         for (auto& [names, seen] : projections)
             if (seen.out_size == weights.out_size && seen.in_size == weights.in_size)
                 return (void)(names += std::string("/") + name);

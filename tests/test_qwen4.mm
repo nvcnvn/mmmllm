@@ -227,7 +227,7 @@ struct Qwen4Test {
     void router() {
         const int k = model.experts_per_token, experts = model.experts;
         for (int layer : {0, 3})
-            for (int rows : {1, 8, 600}) {
+            for (int rows : {1, 8, 16, 32, 600}) {
                 const std::string at = "c0/L" + std::to_string(layer) + "/", suffix = ", layer " + std::to_string(layer) +
                                                                                        ", " + std::to_string(rows) + " rows";
                 shape(rows);
@@ -269,7 +269,7 @@ struct Qwen4Test {
     void experts() {
         const int k = model.experts_per_token;
         for (int layer : {0, 3})
-            for (int rows : {1, 8, 600}) {
+            for (int rows : {1, 8, 16, 32, 600}) {
                 const std::string at = "c0/L" + std::to_string(layer) + "/", suffix = ", layer " + std::to_string(layer) +
                                                                                        ", " + std::to_string(rows) + " rows";
                 shape(rows);
@@ -469,6 +469,17 @@ struct Qwen4Test {
         printf("  decode rows whose n-gram rows match their tokens: %d of %d (%d steps mix known and fed rows)%s\n",
                matched, rows_checked, fed_and_known, matched == rows_checked && fed_and_known ? "" : "  FAIL");
         ok &= matched == rows_checked && fed_and_known > 0;
+        // leave with 2 fed steps in flight: ~DecodeLane must wait for them and their listeners (they read the lane's
+        // tables and the Memory, destroyed right after it)
+        for (int k = 0; k < 2; k++) {  // the first with the tokens just polled, the second fed from it
+            mllm::DecodeWork work{(uint64_t)submitted++, {}};
+            for (size_t j = 0; j < requests.size(); j++) {
+                const Request& r = requests[j];
+                const int position = (int)r.prompt.size() - 1 + submitted - 1 - r.joins;
+                work.rows.push_back({(int)j, k ? -1 : r.token, position, r.pages, r.state, {}, -1, {}});
+            }
+            decode.submit(std::move(work));
+        }
     }
 
     // The prefix cache's resume on layers 0-3, at lane level as the engine does it (Engine::start_state): request A
@@ -711,7 +722,7 @@ struct Qwen4Test {
     void hyper() {
         const int streams = model.hyper_streams, hidden = model.hidden;
         for (int layer : {0, 3})
-            for (int rows : {1, 8, 600}) {
+            for (int rows : {1, 8, 16, 32, 600}) {
                 const std::string at = "c0/L" + std::to_string(layer) + "/", suffix = ", layer " + std::to_string(layer) +
                                                                                        ", " + std::to_string(rows) + " rows";
                 shape(rows);
@@ -733,7 +744,7 @@ struct Qwen4Test {
                 });
                 check("inject (h_mid)" + suffix, bf16_values(ws.residual, (size_t)rows * streams * hidden), want(at + "h_mid", rows));
             }
-        for (int rows : {1, 8, 600}) {
+        for (int rows : {1, 8, 16, 32, 600}) {
             shape(rows);
             put("c0/L3/h_out", ws.residual, rows);
             run([&] { ops.mix_final_streams(ws); });

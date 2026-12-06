@@ -359,8 +359,14 @@ DecodeLane::DecodeLane(GpuOps& ops, Memory& mem, int max_batch, int max_context)
     if (!mem.spec.ple_layers.empty()) {
         ngram.emplace(mem.spec, 0);
         ngram_event = [mem.device newSharedEvent];
-        ngram_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("mllm.ngram", DISPATCH_QUEUE_SERIAL)];
+        ngram_queue = dispatch_queue_create("mllm.ngram", DISPATCH_QUEUE_SERIAL);
+        ngram_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ngram_queue];
     }
+}
+
+DecodeLane::~DecodeLane() {
+    wait();          // the last step waits for its rows' listener, so every listener has been queued by now
+    drain_ngrams();  // ... and has run
 }
 
 // Step work.step's n-gram rows: a row with its token now, a fed row once step N = work.step - 1 has chosen it (on
@@ -521,6 +527,9 @@ std::vector<std::pair<int, int>> DecodeLane::poll() {
             // a failed command buffer may skip its signal: units released at its step would stay pending for
             // good. Everything committed has completed now, so mark it done (one queue, in order).
             event.signaledValue = std::max(event.signaledValue, in_flight.back().work.step + 1);
+            // that wakes any listener still waiting; it writes n-gram history into its rows' state units: let it
+            // finish before the engine releases (and reuses) them
+            drain_ngrams();
             in_flight.clear();
             throw error;
         }

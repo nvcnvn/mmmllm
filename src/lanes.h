@@ -140,6 +140,9 @@ public:
     // Speculative rounds draft this many tokens (k: docs/speculative.md, 4-row verify costs too much for k = 3)
     static constexpr int DRAFTS = 2;
     DecodeLane(GpuOps& ops, Memory& mem, int max_batch, int max_context);
+    // Waits for the steps in flight and the n-gram listener: its block reads the lane's NGram tables, Memory and
+    // workspaces (Engine destroys the lane before them)
+    ~DecodeLane();
     // At most one step ahead: step N + 1 is encoded and committed while N runs. Its rows can take N's token on the
     // GPU (DecodeRow::token -1; greedy or sampled, both chosen there), so a decode of one request never waits for the
     // CPU's encode and commit.
@@ -178,6 +181,10 @@ private:
     std::optional<NGram> ngram;
     id<MTLSharedEvent> ngram_event;
     MTLSharedEventListener* ngram_listener;
+    dispatch_queue_t ngram_queue;  // the listener's (serial): drained before teardown and before a failure is thrown
+    void drain_ngrams() const {
+        if (ngram) dispatch_sync(ngram_queue, ^{});
+    }
     // by step parity: the CPU writes step N + 1's token_ids and reads N's next_token_ids / next_token_scores meanwhile
     Workspace workspaces[2];
     StepTables step_tables;
