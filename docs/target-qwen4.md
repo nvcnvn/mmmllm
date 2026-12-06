@@ -41,7 +41,7 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   - conv weights are [C, K, 1];
   - only `mlp.gate` (the router) is unquantized, while even `shared_expert_gate` (1 row) is 4-bit;
   - 333 `model.vision_tower.*` keys pass through `sanitize` untouched, and the loader must skip them.
-- [ ] `py/dump_qwen4_ref.py`: load layers 0–3, `embed_tokens`, `hyper_connection_mixer` and `lm_head` lazily (as `fp16_range.py` does). Run mlx-lm's own modules in fp32 on these inputs:
+- [x] `py/dump_qwen4_ref.py`: load layers 0–3, `embed_tokens`, `hyper_connection_mixer` and `lm_head` lazily (as `fp16_range.py` does). Run mlx-lm's own modules in fp32 on these inputs:
   - a 600-token prompt as 1 chunk + 3 decode steps;
   - the same prompt as 2 chunks, so state carries across chunks;
   - a 3000-token prompt, past `indexer_budget` = 2048, + 3 decode steps;
@@ -56,6 +56,8 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   - for `NGramEmbedding`: the rows, the hash constants, cache slot 3;
   - for `PLELayer`: the output and conv state;
   - the mixer output, and the top-64 logits + logsumexp.
+
+  **Done:** A (600 + 3 decode steps), B (2 × 300), C (3000 + 3, layer 3) and D (EOS inside) are in `$MLLM_CACHE/golden/qwen4-modules/`. They hold every key listed above, and every `test_qwen4` module and `test_ngram` read them.
 
   **Check:** two runs are byte-identical, and the whole script runs in under a minute.
 
