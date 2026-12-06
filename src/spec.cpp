@@ -49,9 +49,11 @@ ModelSpec load(const std::string& model) {
     nlohmann::json config = nlohmann::json::parse(config_file);
     const nlohmann::json& text = config.contains("text_config") ? config["text_config"] : config;
     std::string model_type = text.at("model_type");
-    if (model_type != "qwen3_5" && model_type != "qwen3_5_text")  // ponytail: one family until a second one runs
-        throw std::runtime_error("unsupported model_type " + model_type);
     ModelSpec spec;
+    if (model_type == "qwen4_moe" || model_type == "qwen4_moe_text")
+        spec.family = "qwen4";
+    else if (model_type != "qwen3_5" && model_type != "qwen3_5_text")
+        throw std::runtime_error("unsupported model_type " + model_type);
     spec.path = path;
     for (const auto& kind : text.at("layer_types")) spec.kinds.push_back(kind == "full_attention" ? "full" : "linear");
     spec.hidden = text.at("hidden_size");
@@ -64,6 +66,29 @@ ModelSpec load(const std::string& model) {
     spec.linear_key_dim = text.at("linear_key_head_dim");
     spec.linear_value_dim = text.at("linear_value_head_dim");
     spec.conv_kernel = text.at("linear_conv_kernel_dim");
+    if (spec.family == "qwen4") {  // field names and defaults as mlx-lm's qwen4_exp TextArgs
+        spec.output_gate = text.value("output_gate_type", text.value("hidden_act", std::string("silu")));
+        spec.hyper_streams = text.at("hc_count");
+        spec.hyper_lowrank = text.at("hc_lowrank");
+        spec.experts = text.at("num_experts");
+        spec.experts_per_token = text.at("num_experts_per_tok");
+        spec.expert_intermediate = text.at("moe_intermediate_size");
+        spec.shared_expert_intermediate = text.at("shared_expert_intermediate_size");
+        spec.indexer_heads = text.at("indexer_n_heads");
+        spec.indexer_head_dim = text.at("indexer_head_dim");
+        spec.indexer_budget = text.at("indexer_budget");
+        spec.indexer_compress_ratio = text.at("indexer_compress_ratio");
+        if (text.at("indexer_kv_heads") != 1) throw std::runtime_error("qwen4: indexer_kv_heads != 1");
+        spec.ngram_size = text.at("ngram_size");
+        spec.heads_per_ngram = text.at("heads_per_ngram");
+        spec.ngram_vocab_base = text.at("ngram_vocab_size_base");
+        spec.ngram_seed = text.value("seed", 1234);
+        spec.ple_embed_dim = text.at("ple_embed_dim");
+        spec.ple_conv_kernel = text.value("ple_conv_kernel_size", 4);
+        for (int layer : text.at("ple_layer_ids")) spec.ple_layers.push_back(layer - 1);  // config counts from 1
+        const nlohmann::json& eos = text.at("eos_token_id");
+        spec.eos = eos.is_array() ? eos.at(0).get<int>() : eos.get<int>();
+    }
     spec.mtp_file = weights_dir(path) + "/mtp/mtp.safetensors";
     if (!fs::exists(spec.mtp_file)) spec.mtp_file = getenv("MLLM_DRAFT") ? getenv("MLLM_DRAFT") : "";
     if (!spec.mtp_file.empty() && !fs::exists(spec.mtp_file)) spec.mtp_file.clear();

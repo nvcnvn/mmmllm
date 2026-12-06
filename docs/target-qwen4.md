@@ -72,24 +72,35 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   It takes 73 s. `p1024` matches `fp16_range.py` exactly (1.77e-2, max 0.366, top-1 0.9531). Results are in `fp32_ref.safetensors` and `fp32_bars.json`. The checkpoint's template adds a system turn, "Reasoning effort is set to high.", by default.
 
 ## 1. Spec and weights
-- [ ] `ModelSpec` gets the Qwen4 fields:
+- [x] `ModelSpec` gets the Qwen4 fields:
   - `hc_count`, `hc_lowrank`;
   - experts, top-k, `moe_intermediate`, `shared_intermediate`;
   - `indexer_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio`;
   - `ngram_size`, `heads_per_ngram`, `ngram_vocab_size_base`, `ple_embed_dim`, `ple_conv_kernel`, `ple_layer_ids`;
   - `eos`, `seed` (1234 when the config has none);
-  - `output_gate_type` (`sigmoid`; Qwen3.5 uses `silu`);
-  - `rms_norm_eps`, which removes the ponytail in `gpu.h:101`.
+  - `output_gate_type` (`sigmoid`; Qwen3.5 uses `silu`).
 
   Text-only M-RoPE equals plain RoPE, so `mrope_section` is read and ignored. **Check:** `test_spec` gets every field from the Qwen4 `config.json`, and the 0.8B / 9B / 27B specs stay unchanged.
-- [ ] Weights: load the Qwen4 tensor names:
+
+  **Done:**
+  - `spec.family` ("qwen3_5" | "qwen4") selects the path, and `GpuOps` refuses Qwen4 until group 4.
+  - The fields use the C++ names: `hyper_streams`, `hyper_lowrank`, `experts`, `experts_per_token`, `expert_intermediate`, `shared_expert_intermediate`, `indexer_*`, `ngram_*`, `ple_*`, `eos`, `output_gate`.
+  - `ple_layers` counts from 0.
+  - `rms_norm_eps` (1e-6) and RoPE (θ 1e7, 64 of 256 dims) equal Qwen3.5's, so `gpu.h:101`'s ponytail stays.
+- [x] Weights: load the Qwen4 tensor names:
   - `attn_hyper_connection`, `mlp_hyper_connection`, `hyper_connection_mixer` (there is no final norm);
   - `mlp.gate`, the router, which is bf16 and not quantized;
   - `mlp.switch_mlp.{gate,up,down}_proj` stacked as [E, out, in];
   - `shared_expert`, `shared_expert_gate`;
   - `self_attn.indexer.*`, `ple.*`, and the untied `lm_head`.
 
-  The GPU weights cache is a new `<key>-v4` layout for Qwen4 only. It skips `vision_tower`, `mtp` and `ple_embedding.ngram_embedding.*`. **Check:** `test_weights` with `MLLM_MODEL=…Qwen4…`: every tensor the model reads is present with mlx-lm's shape. The weights cache holds no n-gram tables and is ~19 GB. A hash of a sample of tensors matches Python.
+  The GPU weights cache skips `vision_tower`, `mtp` and `ple_embedding.ngram_embedding.*`. **Check:** `test_weights` with `MLLM_MODEL=…Qwen4…`: every tensor the model reads is present with mlx-lm's shape. The weights cache holds no n-gram tables and is ~19 GB. A hash of a sample of tensors matches Python.
+
+  **Done:**
+  - `memory.mm` `gpu_reads(spec, name)` keeps `language_model.*` for 3.5 and, for Qwen4, everything but the vision tower, MTP and n-gram tables. Qwen4's checkpoint has no `language_model.` prefix.
+  - The `-v3` suffix stays, because no older Qwen4 cache exists to invalidate.
+  - The existing `MERGED` chains apply as they are: in_proj qkv/z/b/a, and q/k/v. The shared expert's gate/up isn't merged.
+  - `test_weights`, checked against `py/dump_qwen4_ref.py`'s `weights.json`: 2223 tensors, 19.7 GB, the 48 n-gram tensors left out, and the sampled hashes equal after GPU read-back. The first run writes the cache in 2 minutes.
 
 ## 2. Memory and budget
 - [ ] KV unit: each full layer holds K/V (2 heads × 256) plus the indexer's raw key and block key (128 + 128 per token). That's ~25 KB per token over 10 layers. **Check:** `test_memory`: `kv_offset` and the new `indexer_offset` ranges are disjoint and fit inside the unit. A write followed by a read through the offsets round-trips. The Qwen3.5 offsets stay byte-identical.

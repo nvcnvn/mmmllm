@@ -21,6 +21,9 @@ inline const std::vector<std::vector<std::string>> MERGED = {
     {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"},
     {"mlp.gate_proj", "mlp.up_proj"}};
 
+// Whether the weights cache keeps tensor `name` (memory.mm)
+bool gpu_reads(const ModelSpec& spec, const std::string& name);
+
 // The model's safetensors, rewritten once into the cache (memory.mm aligned_weight_files), mmapped; each file wrapped
 // once as a no-copy MTLBuffer. A tensor = buffer + offset.
 struct Weights {

@@ -1,5 +1,8 @@
 // Weights check: every tensor, bound at its offset in its no-copy MTLBuffer and copied out by the GPU,
-// hashes (sha256) to what Python saw in the original files.
+// hashes (sha256) to what Python saw in the original files. Qwen4 (MLLM_MODEL=mlx-community/Qwen4-35B-A3B-4bit):
+// against py/dump_qwen4_ref.py's weights.json, every tensor mlx-lm reads is there with its dtype and shape except the
+// n-gram tables (the CPU reads those from the source files), and the sampled tensors (layers 0, 1, 3, top level) hash
+// equal.
 #include <CommonCrypto/CommonDigest.h>
 
 #include <cassert>
@@ -33,15 +36,23 @@ static std::string sha256_hex(const void* data, size_t bytes) {
 
 int main() {
     mllm::ModelSpec model = mllm::spec::load(golden::MODEL);
-    std::ifstream file(golden::dir(model) + "/weights.json");
+    const bool qwen4 = model.family == "qwen4";
+    std::ifstream file(qwen4 ? mllm::spec::cache_dir() + "/golden/qwen4-modules/weights.json"
+                             : golden::dir(model) + "/weights.json");
     nlohmann::json want = nlohmann::json::parse(file);
     if (model.mtp)  // tools/spec/mtp.py weights: the MTP head's tensors as MLX quantized them, same format
         want.update(nlohmann::json::parse(std::ifstream(golden::dir(model) + "/mtp_weights.json")));
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     mllm::Weights weights(model.path, device);
-    size_t language_model_tensors = 0;  // the weights cache keeps language_model.* only (memory.mm aligned)
-    for (const auto& [name, _] : want.items()) language_model_tensors += name.starts_with("language_model.") || name.starts_with("mtp.");
+    // the weights cache keeps language_model.* only (Qwen4: all but the n-gram tables; memory.mm gpu_reads)
+    auto kept = [&](const std::string& name) {
+        return qwen4 ? name.find(".ngram_embedding.") == std::string::npos
+                     : name.starts_with("language_model.") || name.starts_with("mtp.");
+    };
+    size_t language_model_tensors = 0, bytes = 0;
+    for (const auto& [name, _] : want.items()) language_model_tensors += kept(name);
     assert(weights.st.tensors.size() == language_model_tensors);
+    for (const auto& [name, tensor] : weights.st.tensors) bytes += tensor.nbytes;
     for (size_t i = 0; i < weights.buffers.size(); i++)
         assert(weights.buffers[i].contents == weights.st.files[i].base);  // no copy
 
@@ -56,11 +67,12 @@ int main() {
     id<MTLCommandQueue> queue = [device newCommandQueue];
 
     for (const auto& [name, expected] : want.items()) {
-        if (!name.starts_with("language_model.") && !name.starts_with("mtp.")) continue;
+        if (!kept(name)) continue;
         auto tensor = weights[name];
         assert(tensor.t.dtype == expected["dtype"].get<std::string>() &&
                tensor.t.shape == expected["shape"].get<std::vector<int64_t>>());
         assert(tensor.offset % 16 == 0);
+        if (!expected.contains("sha256")) continue;  // Qwen4 hashes a sample
         // words past the tensor's end stay inside the page-rounded buffer; only nbytes are hashed
         copy_on_gpu(queue, copy, tensor, output);
         std::string hex = sha256_hex(output.contents, tensor.t.nbytes);
@@ -68,6 +80,6 @@ int main() {
         if (want_hex != hex) fprintf(stderr, "%s: sha256 of the GPU read-back differs\n", name.c_str());
         assert(want_hex == hex);
     }
-    printf("%zu tensors in %zu files: GPU read-back hashes equal (%zu others skipped)\nPASS\n", language_model_tensors,
-           weights.buffers.size(), want.size() - language_model_tensors);
+    printf("%zu tensors (%.1f GB) in %zu files: GPU read-back hashes equal (%zu others skipped)\nPASS\n",
+           language_model_tensors, bytes / 1e9, weights.buffers.size(), want.size() - language_model_tensors);
 }

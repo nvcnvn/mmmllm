@@ -11,6 +11,9 @@ venv's mlx-lm (qwen4_exp before upstream's sparse prefill, so the indexer gives 
 
 Files (fp32 activations; ints int32, masks uint8):
   meta.json             {"model", "tokens": {scenario: [[ids of call 0], [ids of call 1], ...]}, "eos"}
+  weights.json          {name: {"dtype", "shape", "sha256"?}} every tensor mlx-lm's model reads, as the checkpoint
+                        stores it (sanitize changes nothing); sha256 of the raw bytes for layers 0, 1, 3 and the
+                        top-level tensors (the n-gram tables excepted: 11 GB)
   A.safetensors         a 600-token prompt as one chunk, then 3 decode steps
   B.safetensors         the same 600 tokens as 2 chunks of 300
   C.safetensors         a 3000-token prompt (past indexer_budget 2048), then 3 decode steps; layer 3 only
@@ -36,6 +39,7 @@ Keys, call N = 0, 1, ... (the prefill chunks, then the decode steps), layer I = 
 import hashlib
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -46,6 +50,7 @@ from mlx_lm.layers.attention import create_attention_mask
 from mlx_lm.layers.recurrent import create_ssm_mask
 from mlx_lm.models import qwen4_exp
 from mlx_lm.models.qwen4_exp.layers import _inject
+from mlx.utils import tree_flatten
 from mlx_lm.utils import load_model
 from tokenizers import Tokenizer
 
@@ -172,6 +177,29 @@ def run(model, chunks, attention_only=False):
     return out
 
 
+def weights_manifest(path, model):
+    """Every tensor the model reads, with the raw-byte sha256 of a sample (see the module docstring)."""
+    stored = {}
+    for f in sorted(Path(path).glob("*.safetensors")):
+        with open(f, "rb") as fh:
+            n = struct.unpack("<Q", fh.read(8))[0]
+            for name, t in json.loads(fh.read(n)).items():
+                if name != "__metadata__":
+                    stored[name] = (f, 8 + n, t)
+    out = {}
+    for name, _ in tree_flatten(model.parameters()):
+        f, base, t = stored[name]
+        entry = {"dtype": t["dtype"], "shape": t["shape"]}
+        layer = name.split(".")[2] if name.startswith("model.layers.") else None
+        if layer in (None, "0", "1", "3") and ".ngram_embedding." not in name:
+            begin, end = t["data_offsets"]
+            with open(f, "rb") as fh:
+                fh.seek(base + begin)
+                entry["sha256"] = hashlib.sha256(fh.read(end - begin)).hexdigest()
+        out[name] = entry
+    return out
+
+
 def to_files(d):
     """fp32 activations; bool masks as uint8."""
     return {k: (v.astype(mx.uint8) if v.dtype == mx.bool_ else v.astype(F32) if mx.issubdtype(v.dtype, mx.floating)
@@ -213,6 +241,7 @@ def main():
         mx.eval(d)
         mx.save_safetensors(str(out_dir / f"{name}.safetensors"), to_files(d))
     (out_dir / "meta.json").write_text(json.dumps({"model": model_id, "tokens": scenarios, "eos": eos}))
+    (out_dir / "weights.json").write_text(json.dumps(weights_manifest(path, model), indent=0))
     for f in sorted(out_dir.iterdir()):
         print(f"{f.name}: {f.stat().st_size / 1e6:8.1f} MB  sha256 {hashlib.sha256(f.read_bytes()).hexdigest()[:16]}")
 

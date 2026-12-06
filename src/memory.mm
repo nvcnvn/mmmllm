@@ -55,12 +55,23 @@ static void remove_stale_partial_copies(const fs::path& dir) {
     }
 }
 
-// Writes source file file_index's language_model.* tensors, in their source order with each chain together, to
+// The tensors GpuOps reads. Qwen3.5 / 3.6 (mlx-vlm layout): language_model.* only. Qwen4 (mlx-lm layout: model.*,
+// lm_head.*): all but the vision tower, the MTP head and the n-gram tables (~11 GB; the CPU reads those rows from the
+// source files, docs/target-qwen4.md).
+bool gpu_reads(const ModelSpec& spec, const std::string& name) {
+    if (spec.family == "qwen4")
+        return !name.starts_with("model.vision_tower.") && !name.starts_with("mtp.") &&
+               name.find(".ngram_embedding.") == std::string::npos;
+    return name.starts_with("language_model.");
+}
+
+// Writes source file file_index's tensors that gpu_reads, in their source order with each chain together, to
 // out_path: the header padded so data starts at 0 mod 16, every tensor at 0 mod 16.
-static void write_aligned_file(const Safetensors& source, size_t file_index, const std::string& out_path) {
+static void write_aligned_file(const ModelSpec& spec, const Safetensors& source, size_t file_index,
+                               const std::string& out_path) {
     std::vector<std::pair<size_t, std::string>> by_offset;  // this file's tensors in their source order
     for (const auto& [name, tensor] : source.tensors)
-        if (tensor.file == (int)file_index && name.starts_with("language_model."))
+        if (tensor.file == (int)file_index && gpu_reads(spec, name))
             by_offset.emplace_back(tensor.offset, name);
     std::sort(by_offset.begin(), by_offset.end());
     nlohmann::ordered_json header_json;
@@ -99,12 +110,13 @@ static void write_aligned_file(const Safetensors& source, size_t file_index, con
 // buffer offsets aligned, but safetensors only pads its JSON header if the writer chose to (mlx-community files
 // don't), so the header is padded to put data at 0 mod 16 and every tensor at 0 mod 16; (b) each MERGED chain's
 // weight / scales / biases are written back to back, so a merged multiply is a view of the file, not a copy at load
-// (architecture.md Deferred, "before the 27B target"); (c) only language_model.* tensors (v3: the vision tower,
+// (architecture.md Deferred, "before the 27B target"); (c) only the tensors gpu_reads (v3: the vision tower,
 // 0.9 GB at 27B, is never read). Tensor bytes and names are unchanged. A chain member in another source file moves
 // to its first member's file. The MTP head's file (ModelSpec::mtp_file, written aligned the same way) is loaded
 // too when there is one.
 static std::vector<std::string> aligned_weight_files(const std::string& path) {
     const std::vector<std::string> files = files_in(path);
+    const ModelSpec model = spec::load(path);
     const fs::path dir = spec::weights_dir(path);
     std::vector<std::string> out;
     for (const auto& file : files) out.push_back((dir / fs::path(file).filename()).string());
@@ -113,9 +125,9 @@ static std::vector<std::string> aligned_weight_files(const std::string& path) {
         fs::create_directories(dir);
         remove_stale_partial_copies(dir);
         for (size_t file_index = 0; file_index < files.size(); file_index++)
-            write_aligned_file(source, file_index, out[file_index]);
+            write_aligned_file(model, source, file_index, out[file_index]);
     }
-    if (const std::string mtp = spec::load(path).mtp_file; !mtp.empty()) out.push_back(mtp);
+    if (!model.mtp_file.empty()) out.push_back(model.mtp_file);
     return out;
 }
 

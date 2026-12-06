@@ -98,6 +98,7 @@ static QuantizedWeights merged_weights(std::initializer_list<QuantizedWeights*> 
 }
 
 GpuOps::GpuOps(Memory& mem, const Weights& weights) : spec(mem.spec), mem(mem), device(mem.device) {
+    if (spec.family != "qwen3_5") throw std::runtime_error("GpuOps: " + spec.family + " isn't supported yet (docs/target-qwen4.md)");
     // MLX picks kernels and tile sizes by GPU generation and size (gpu_rules.h); $MLX_METAL_GPU_ARCH overrides the
     // name as in MLX, so both engines can be run with another chip's rules on this one.
     const char* arch_override = getenv("MLX_METAL_GPU_ARCH");
