@@ -174,7 +174,10 @@ void GpuOps::load_kernels() {
     normalize_wide_kernel = pipeline(@"rms_loopedbfloat16");
     add_kernel = pipeline(@"add");
     activate_gate_kernel = pipeline(@"swiglu");
-    activate_gate_precise_kernel = pipeline(@"precise_swiglu");
+    // the gated RMSNorm's activation (output_gate_type): silu (Qwen3.5) or sigmoid (Qwen4)
+    if (spec.output_gate != "silu" && spec.output_gate != "sigmoid")
+        throw std::runtime_error("GpuOps: output_gate_type " + spec.output_gate + " not supported");
+    activate_gate_precise_kernel = pipeline(spec.output_gate == "sigmoid" ? @"precise_sigmoid_gate" : @"precise_swiglu");
     split_query_gate_kernel = pipeline(@"split_q_gate");
     concat_rows_kernel = pipeline(@"concat_rows");
     hyper_norm_kernel = pipeline(@"hyper_norm");
@@ -539,6 +542,11 @@ void GpuOps::linear_attention_inputs(int i, Workspace& ws) {
     start_layer(layers[i], ws, rows_of(ws));
 }
 
+void GpuOps::output_projection(int i, Workspace& ws) {
+    const int rows = rows_of(ws);
+    multiply_weights(layers.at(i).attention_output, {ws.attention_result}, {ws.projected}, rows);
+}
+
 void GpuOps::attention_output(int i, Workspace& ws) { add_attention_output(layers.at(i), ws, rows_of(ws)); }
 
 void GpuOps::dense_mlp(int i, Workspace& ws) { add_feed_forward(layers.at(i), ws, rows_of(ws)); }
@@ -731,9 +739,10 @@ void GpuOps::add_feed_forward(const Layer& previous, Workspace& ws, int rows) {
     add({ws.after_attention}, {ws.projected}, {ws.residual}, (size_t)rows * hidden);
 }
 
-// normalized = attention_norm(residual), then the projections attention reads
+// normalized = attention_norm(residual), then the projections attention reads. With hyper-connections there is no
+// attention_norm: hyper_mix already wrote normalized.
 void GpuOps::start_layer(const Layer& layer, Workspace& ws, int rows) {
-    normalize(layer.attention_norm, {ws.residual}, {ws.normalized}, rows, spec.hidden);
+    if (layer.attention_norm.buffer) normalize(layer.attention_norm, {ws.residual}, {ws.normalized}, rows, spec.hidden);
     const bool merged = merge_projections && rows == 1;
     if (layer.is_linear && merged) {
         multiply_weights(layer.merged_linear_projections, {ws.normalized}, {ws.query_key_value}, rows);

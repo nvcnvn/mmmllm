@@ -267,3 +267,9 @@ template [[host_name("conv_norm_qk_4")]] [[kernel]] decltype(conv_norm_qk<4>) co
   device half* d = dst + size_t(i.y) * row + i.x * 8;
   for (int j = 0; j < 8; j++, q >>= 4) d[j] = static_cast<half>(s * float(q & 0xf) + b);
 }
+
+// Qwen4's RMSNormGated with output_gate_type sigmoid: (sigmoid(float(gate)) * float(x)) -> bf16. out may alias x.
+[[kernel]] void precise_sigmoid_gate(const device bfloat16_t* gate [[buffer(0)]], const device bfloat16_t* x [[buffer(1)]],
+                                     device bfloat16_t* out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+  out[i] = static_cast<bfloat16_t>(Multiply{}(Sigmoid{}(static_cast<float>(gate[i])), static_cast<float>(x[i])));
+}

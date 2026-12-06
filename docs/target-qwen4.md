@@ -165,9 +165,17 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - **Speed is still open** (cold-cache times, not benchmarks): 0.14–0.19 ms at 1 row, 1.3–2.4 ms at 8 rows, 15–21 ms at 600 rows.
     - 8 rows looks slow on the sorted path: 64 pairs, mostly 1-row tiles, and a one-threadgroup sort. Try `expert_qmv` up to 16 rows.
     - Prefill: measure TFLOPS against the roofline once the GPU is free.
-- [ ] **Gated DeltaNet with Qwen4 shapes:** 16 key / 32 value heads of 128, and a `sigmoid` output gate (a new variant of `normalize_and_gate`). **Check:** the output, conv state and recurrent state of layer 0, after one chunk, after 2 chunks, and after each decode step.
-- [ ] **Full attention with Qwen4 shapes:** 16 query / 2 KV heads, head_dim 256, the gate inside `q_proj`, RoPE on 64 of 256 dims with θ = 1e7. Context ≤ 2048, so this is plain causal attention. **Check:** layer 3's `Attention` output and K/V pages on the 600-token prompt, prefill and decode.
-- [ ] **QSA indexer:**
+- [x] **Gated DeltaNet with Qwen4 shapes:** 16 key / 32 value heads of 128, and a `sigmoid` output gate (a new variant of `normalize_and_gate`). **Check:** the output, conv state and recurrent state of layer 0, after one chunk, after 2 chunks, and after each decode step.
+
+  **Done:**
+  - `precise_sigmoid_gate` follows `output_gate_type`; the normalize_qk eps is the same as 3.5's.
+  - `start_layer` skips `attention_norm` when there is none, because `hyper_mix` wrote the input.
+  - New step `output_projection(i)`: `o_proj` alone, which `hyper_inject` then adds.
+  - `test_qwen4 gdn` (A: 600 + 3 decode steps; B: 2 × 300): outputs ≥ 0.99998, conv state ≥ 0.999998, recurrent state ≥ 0.99997.
+- [x] **Full attention with Qwen4 shapes:** 16 query / 2 KV heads, head_dim 256, the gate inside `q_proj`, RoPE on 64 of 256 dims with θ = 1e7. Context ≤ 2048, so this is plain causal attention. **Check:** layer 3's `Attention` output and K/V pages on the 600-token prompt, prefill and decode.
+
+  **Done:** it needed no new kernel, since Qwen3.5's full attention has the same structure. `test_qwen4 attention` (A and B, as above): outputs ≥ 0.99996, K/V pages ≥ 0.99999.
+- [ ] **QSA indexer:** (as read in mlx-lm: the cache holds only the raw keys, `index_qk_proj`'s last 128 with no norm and no RoPE. Each call pools every complete block (the mean of 4, in fp32), then applies `k_layernorm`, then `block_rope` with scale 4, i.e. at the block's first token. Queries get `q_layernorm`, then RoPE at their own position. Storing the pooled block key once its block completes is our optimization, and it must equal the re-pooled key.)
   - `index_qk_proj`, then the q/k layer norms;
   - RoPE: queries at their own position, block keys at the block's first token (offset − 3, as in `_update_cache`);
   - the raw keys go into the pages;

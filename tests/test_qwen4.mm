@@ -1,12 +1,13 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,12 +41,111 @@ struct Qwen4Test {
     mllm::Workspace ws;
     id<MTLCommandQueue> queue;
     mllm::Safetensors reference;  // scenario A: 600 prompt tokens, then 3 decode steps
+    std::map<std::string, std::unique_ptr<mllm::Safetensors>> scenarios;  // A, B (2 chunks of 300), on first use
+    mllm::StepTables tables;
+    uint64_t step = 0;
     bool ok = true;
 
     Qwen4Test(const mllm::ModelSpec& spec, id<MTLDevice> gpu, const std::string& dumps)
-        : model(spec), device(gpu), weights(spec.path, gpu), memory(spec, gpu, 64 * mllm::Memory::unit_of(spec)),
+        : model(spec), device(gpu), weights(spec.path, gpu), memory(spec, gpu, 256 * mllm::Memory::unit_of(spec)),
           ops(memory, weights), ws(ops.workspace(600, 8, 4096)), queue([gpu newCommandQueue]),
-          reference(dumps + "/A.safetensors") {}
+          reference(dumps + "/A.safetensors"), tables(memory.step_tables(8, 4096)), dumps(dumps) {}
+    std::string dumps;
+
+    // The arena: one request, its state slot in units 0 .. state_units - 1, its pages in the units after
+    const mllm::Safetensors& scenario(const std::string& name) {
+        auto& file = scenarios[name];
+        if (!file) file = std::make_unique<mllm::Safetensors>(dumps + "/" + name + ".safetensors");
+        return *file;
+    }
+    void clear_arena() { memset(memory.arena_buffer.contents, 0, memory.arena_buffer.length); }
+    void set_table(int pos, int n) {
+        std::vector<uint32_t> state(memory.state_units), pages((pos + n + 31) / 32);
+        for (uint32_t u = 0; u < state.size(); u++) state[u] = u;
+        for (uint32_t p = 0; p < pages.size(); p++) pages[p] = memory.state_units + p;
+        ws.step_table = tables.begin(step + 1, step), step++;
+        tables.write(ws.step_table, {{pos, n, pages, state}});
+        ws.request_count = 1, ws.tokens_per_request = n;
+    }
+    const uint8_t* arena(size_t unit, size_t offset) const {
+        return (const uint8_t*)memory.arena_buffer.contents + unit * memory.arena.unit_bytes + offset;
+    }
+    // F32 tensor `key` of scenario file `file`, all of it
+    static std::vector<float> all(const mllm::Safetensors& file, const std::string& key) {
+        const mllm::Tensor& t = file.at(key);
+        const float* data = (const float*)file.data(t);
+        return std::vector<float>(data, data + t.numel());
+    }
+    // ... its first `rows` rows (of [1, T, width]) into buffer as bf16
+    static void put_rows(const mllm::Safetensors& file, const std::string& key, id<MTLBuffer> buffer, int rows) {
+        std::vector<float> values = all(file, key);
+        values.resize((size_t)rows * file.at(key).shape.back());
+        for (size_t i = 0; i < values.size(); i++) ((uint16_t*)buffer.contents)[i] = to_bf16(values[i]);
+    }
+
+    // Replays scenario A (600 tokens, then 3 decode steps) and B (2 chunks of 300) through one layer's attention
+    // block: normalized = the block's input -> inputs, the arena step, the output projection. After each call:
+    // the output, and check_state(file, call prefix, pos + n) for the arena.
+    void replay(int layer, const std::string& input_key,
+                const std::function<void(const mllm::Safetensors&, const std::string&, int)>& check_state) {
+        const bool linear = model.kinds[layer] == "linear";
+        for (const std::string name : {"A", "B"}) {
+            const mllm::Safetensors& file = scenario(name);
+            clear_arena();
+            int pos = 0;
+            // B stores only the state of its first chunk: its inputs and outputs are A's first 300 rows (causal)
+            for (int call = 0; call < (name == "A" ? 4 : 2); call++) {
+                const std::string at = "c" + std::to_string(call) + "/L" + std::to_string(layer) + "/";
+                const bool from_a = name == "B" && call == 0;
+                const mllm::Safetensors& io = from_a ? scenario("A") : file;
+                const int n = name == "B" ? 300 : call ? 1 : 600;
+                set_table(pos, n);
+                put_rows(io, at + input_key, ws.normalized, n);
+                run([&] {
+                    if (linear) ops.linear_attention_inputs(layer, ws), ops.gated_delta(layer, ws);
+                    else ops.full_attention_inputs(layer, ws), ops.full_attention(layer, ws);
+                    ops.output_projection(layer, ws);
+                });
+                const std::string what = name + " call " + std::to_string(call) + " (" + std::to_string(n) + " tokens)";
+                std::vector<float> want_output = all(io, at + "attn_out");
+                want_output.resize((size_t)n * model.hidden);
+                check("output, " + what, bf16_values(ws.projected, (size_t)n * model.hidden), want_output);
+                check_state(file, at, pos + n);
+                pos += n;
+            }
+        }
+    }
+
+    // Gated DeltaNet of layer 0: output, conv state (bf16) and recurrent state (fp32) after every call
+    void gdn() {
+        const size_t offset = memory.state_offset(0), conv_count = (size_t)(model.conv_kernel - 1) * model.conv_dim();
+        replay(0, "attn_hc/mixed", [&](const mllm::Safetensors& file, const std::string& at, int) {
+            std::vector<float> conv(conv_count);
+            for (size_t i = 0; i < conv_count; i++) conv[i] = from_bf16(((const uint16_t*)arena(0, offset))[i]);
+            check("  conv state", conv, all(file, at + "state/conv"));
+            const std::vector<float> want_state = all(file, at + "state/rec");
+            const float* state = (const float*)arena(0, offset + memory.conv_bytes);
+            check("  recurrent state", std::vector<float>(state, state + want_state.size()), want_state);
+        });
+    }
+
+    // Full attention of layer 3 below indexer_budget (plain causal): output and the K/V pages of every position
+    void attention() {
+        const int heads = model.key_value_heads, head_dim = model.head_dim;
+        replay(3, "attn_in", [&](const mllm::Safetensors& file, const std::string& at, int context) {
+            for (int kv = 0; kv < 2; kv++) {
+                std::vector<float> got;  // [heads, context, head_dim], as the reference's
+                for (int h = 0; h < heads; h++)
+                    for (int t = 0; t < context; t++) {
+                        const uint16_t* row = (const uint16_t*)arena(memory.state_units + t / 32, memory.kv_offset(0, kv, h, t % 32));
+                        for (int d = 0; d < head_dim; d++) got.push_back(from_bf16(row[d]));
+                    }
+                check(kv ? "  values" : "  keys", got, all(file, at + (kv ? "state/v" : "state/k")));
+            }
+        });
+    }
+
+    // GatedResidual of both connections
 
     // The first `rows` rows of reference tensor `key` (F32 [1, T, width]) as floats
     std::vector<float> want(const std::string& key, int rows) {
@@ -210,7 +310,9 @@ int main(int argc, char** argv) {
     }
     Qwen4Test test(model, MTLCreateSystemDefaultDevice(), dumps);
     const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}, {"router", &Qwen4Test::router},
-                                                                    {"experts", &Qwen4Test::experts}};
+                                                                    {"experts", &Qwen4Test::experts},
+                                                                    {"gdn", &Qwen4Test::gdn},
+                                                                    {"attention", &Qwen4Test::attention}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

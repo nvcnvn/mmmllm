@@ -50,6 +50,7 @@ public:
     void linear_attention_inputs(int i, Workspace& ws);  // residual -> normalized -> query_key_value, output_gate,
                                                          // update_rate_input, decay_input
     void attention_output(int i, Workspace& ws);         // after_attention = residual + o_proj(attention_result)
+    void output_projection(int i, Workspace& ws);        // projected = o_proj(attention_result) (hyper_inject adds it)
     void dense_mlp(int i, Workspace& ws);                // residual = after_attention + SwiGLU(norm(after_attention))
     void final_norm(Workspace& ws);                      // residual, in place
     // Hyper-connections (spec.hyper_streams > 1: ws.residual holds the streams, [rows, streams * hidden]).
