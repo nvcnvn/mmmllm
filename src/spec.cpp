@@ -93,6 +93,9 @@ ModelSpec load(const std::string& model) {
     if (!fs::exists(spec.mtp_file)) spec.mtp_file = getenv("MLLM_DRAFT") ? getenv("MLLM_DRAFT") : "";
     if (!spec.mtp_file.empty() && !fs::exists(spec.mtp_file)) spec.mtp_file.clear();
     spec.mtp = !spec.mtp_file.empty();
+    if (spec.mtp && !spec.ple_layers.empty())  // the decode lane hashes one token per row and step (lanes.mm)
+        throw std::runtime_error(spec.mtp_file + ": speculative decoding doesn't run models with an n-gram layer "
+                                 "(Qwen4) yet: unset MLLM_DRAFT");
     return spec;
 }
 

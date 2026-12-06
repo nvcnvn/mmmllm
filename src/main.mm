@@ -421,6 +421,9 @@ static int prefill_chunk(const std::string& prefill_on) {
 static mllm::EngineSizes fit(const std::string& model, const std::string& prefill_on, double default_gib,
                              int max_batch, bool batch_given) {
     const mllm::ModelSpec spec = mllm::spec::load(model);
+    if (prefill_on == "ane" && !spec.ple_layers.empty())
+        throw std::runtime_error(model + ": ANE prefill doesn't run models with an n-gram layer (Qwen4) yet: use the "
+                                 "GPU prefill (the default)");
     const size_t unit = mllm::Memory::unit_of(spec);
     size_t weights = 0;  // what Weights loads (the headers only are read here)
     for (const auto& [name, tensor] : mllm::Safetensors(spec.path).tensors)
@@ -666,8 +669,8 @@ static int usage() {
             "         layer at a time (Core ML blocks: mmmllm[ane] builds them first), 1024-token chunks\n"
             "         [--prefix-cache on|off]: reuse prompt prefixes across requests (default on; off for bench, whose\n"
             "         trials repeat the same prompts)\n"
-            "ENGINE (generate, chat, bench, serve): [--arena-gib G] (default 1, serve 2; 12 at 2 MiB units, the 27B)\n"
-            "         [--max-ctx N] (default 16384; 32768 at 2 MiB units); defaults (and serve's max batch) lowered to\n"
+            "ENGINE (generate, chat, bench, serve): [--arena-gib G] (default 1, serve 2; 12 past 8 GB of weights: the 27B, Qwen4)\n"
+            "         [--max-ctx N] (default 16384; 32768 past 8 GB of weights); defaults (and serve's max batch) lowered to\n"
             "         fit the GPU's working set\n", program_name);
     return 2;
 }

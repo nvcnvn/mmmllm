@@ -289,7 +289,14 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Qwen4's tokenizer has no normalizer, so NFC is skipped for it.
   - `py/dump_qwen4_chat.py` writes transformers' `apply_chat_template` ids. `test_tokenizer`: 16 strings plus 15 chats (the golden 5 × high / off / low) equal them, and `continue_chat` equals `encode_chat` of the whole chat.
   - The CLI and server pass the default `high`. A per-request effort in the API waits until someone asks for it.
-- [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
+- [x] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
+
+  **Done:**
+  - `spec::load` refuses an MTP head (`MLLM_DRAFT`) for a model with an n-gram layer.
+  - `fit()` refuses `--prefill ane` before loading anything.
+  - Each prints one line and exits 1 (tried with `mllm generate`).
+  - Image input was already refused for every model: the server accepts only text parts, and the CLI takes text.
+  - Behind those, `DecodeLane` and `PrefillLane` throw too, so library users are covered.
 
 ## 6. ANE prefill
 - [ ] **Block builder:** `py/mmmllm/ane.py` builds Qwen4's call A and call B per layer from the real weights. It starts from `tools/ane_moe/build.py`, with the router left out and the slices as decided above. Weights are fp16 dequantized from the 4-bit checkpoint, baked in. A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
