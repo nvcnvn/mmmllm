@@ -185,12 +185,24 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
 
   **Check:** below 2048 tokens of context nothing is selected. On the 3000-token prompt the selected blocks overlap the reference ≥ 99% for every query (print the near-ties), for prefill rows and decode steps.
 - [ ] **Sparse attention:** decode gathers the selected (k+1)·4 positions from the pages and runs SDPA with the `valid` mask. Prefill uses indexed attention over each query's selection; compare with upstream mlx-lm's `kernels/sparse_attention.py`. **Check:** layer 3 on the 3000-token prompt reaches cos ≥ 0.999, prefill and decode. Time it against dense attention at 3000 and 32k tokens of context (random K/V for 32k).
-- [ ] **N-gram embedding (CPU):**
+- [x] **N-gram embedding (CPU):**
   - the hash constants: splitmix64 multipliers, and table sizes that are the first primes after `ngram_vocab_size_base`;
   - the EOS shift (`_ngram_tokens`) and the XOR-mod hash;
   - 16 row lookups from the memory-mapped tables, dequantized to bf16.
 
   **Check:** the constants equal mlx-lm's `_mults` / `_sizes`, and the checkpoint's `layer_multipliers` if it stores one. Hashed row ids match exactly, the EOS sequence included. The embedding reaches cos ≥ 0.9999. A plain C++ test: no GPU, one thread, under 1 s.
+
+  **Done:** `src/ngram.{h,cpp}` `NGram`:
+  - `rows(history, tokens)` updates the history (the last 2 tokens) as it goes.
+  - `embed(rows)` dequantizes the 4-bit rows from the checkpoint's files, memory-mapped.
+  - `tests/test_ngram`:
+    - multipliers and sizes equal mlx-lm's;
+    - rows are exact: D (eos inside) and A (600 tokens + 3 decode calls, history carried over), 9,688 rows;
+    - embeddings are at cos 1.0000000.
+  - Time is 0.03 s warm but **7 s cold**: 9.7k random rows at ~0.7 ms each from the T5 (USB). For item 5.1:
+    - a cold 1024-token prefill would wait ~11 s on the tables, and a cold decode step ~11 ms;
+    - read the rows in parallel or prefetch them (queue depth), or keep the tables on the internal SSD;
+    - measure the hit rate once real chats run.
 - [ ] **PLE layer (GPU part):**
   - `key_proj` / `value_proj`;
   - the grouped `norm_key` / `norm_query`;
