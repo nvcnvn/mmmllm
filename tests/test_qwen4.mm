@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -140,6 +140,25 @@ struct Qwen4Test {
             }
     }
 
+    // SparseMoeBlock's output from the reference's picks (its ids and weights: a near-tie swap would differ by design)
+    void experts() {
+        const int k = model.experts_per_token;
+        for (int layer : {0, 3})
+            for (int rows : {1, 8, 600}) {
+                const std::string at = "c0/L" + std::to_string(layer) + "/", suffix = ", layer " + std::to_string(layer) +
+                                                                                       ", " + std::to_string(rows) + " rows";
+                shape(rows);
+                put(at + "mlp_hc/mixed", ws.normalized, rows);
+                const mllm::Tensor& ids = reference.at(at + "topk_ids");
+                memcpy(ws.expert_ids.contents, reference.data(ids), (size_t)rows * k * sizeof(int32_t));
+                const std::vector<float> weights = want(at + "topk_weights", rows);
+                memcpy(ws.expert_weights.contents, weights.data(), weights.size() * sizeof(float));
+                const double seconds = mllm::encode_and_wait(queue, ws, [&] { ops.experts(layer, ws); });
+                check("moe_out" + suffix, bf16_values(ws.projected, (size_t)rows * model.hidden), want(at + "moe_out", rows));
+                printf("  %-34s %.3f ms GPU\n", "", seconds * 1e3);
+            }
+    }
+
     // GatedResidual of both connections (layers 0, 3) and the mixer; _inject after attention
     void hyper() {
         const int streams = model.hyper_streams, hidden = model.hidden;
@@ -190,7 +209,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     Qwen4Test test(model, MTLCreateSystemDefaultDevice(), dumps);
-    const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}, {"router", &Qwen4Test::router}};
+    const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}, {"router", &Qwen4Test::router},
+                                                                    {"experts", &Qwen4Test::experts}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

@@ -111,6 +111,11 @@ struct Workspace {
     id<MTLBuffer> hyper_normed, hyper_up, hyper_down, hyper_low, attention_inject, mlp_inject;
     // Mixture of experts: router_logits [rows, experts] float, expert_ids [rows, top-k] int32, expert_weights float
     id<MTLBuffer> router_logits, expert_ids, expert_weights;
+    // per (row, pick) pair, max_rows * top-k of them: expert_rows (the input rows sorted by expert) / expert_out
+    // [pairs, hidden], expert_gate / expert_up [pairs, expert width]; expert_offsets [experts], expert_order /
+    // expert_position [pairs] int32 (the sort); shared_out [rows, hidden], shared_scale [rows] (the shared expert's)
+    id<MTLBuffer> expert_rows, expert_gate, expert_up, expert_out, expert_offsets, expert_order, expert_position;
+    id<MTLBuffer> shared_out, shared_scale;
 };
 
 // Per-step uint32 unit lists the GPU reads, 2 copies by step parity (memory-design "Step tables").

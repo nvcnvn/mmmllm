@@ -149,12 +149,22 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
     - logits are at cos 1.0000000;
     - 7 of 9,600 picks differ from the reference, all near-ties (≤ 1e-3 of logit);
     - weights are at cos ≥ 0.9999999, max |diff| 2.5e-4.
-- [ ] **Experts:**
+- [x] **Experts:** (correctness done; speed waits for the GPU)
   - decode: gather-qmv over the 8 picked experts per row, for 1–16 rows;
   - prefill: group the rows by expert and run gather-qmm;
   - then SwiGLU, the weighted sum, and the shared expert scaled by `sigmoid(shared_expert_gate)`.
 
   Start from the vendored `affine_gather_qmv` / `affine_gather_qmm_t`. mlx-lm's runs at only ~3 TFLOPS at S=1024, and experts are the GPU's largest share in the ANE split, so this kernel sets prefill speed. **Check:** the `SparseMoeBlock` output of layers 0 and 3 at 1, 8 and 600 rows. Print the decode time next to (active-expert bytes / bandwidth), and the prefill TFLOPS.
+
+  **Done (correctness):**
+  - Op: `GpuOps::experts(i)`.
+  - Under 64 pairs (row × pick) it uses `expert_qmv`: MLX's `qmv_fast` on each pair's expert, with the pairs in order.
+  - From 64 pairs, as mlx-lm's `do_sort`, it uses `sort_pairs` (offsets, order and position per expert), then `gather_pair_rows`, then MLX's `gather_qmm_rhs` (BM 16, BN 32, BK 32).
+  - `combine_experts` does the weighted sum plus the sigmoid-gated shared expert. The shared expert runs on the existing `multiply_weights`.
+  - `test_qwen4 experts`, on the reference's picks: cos ≥ 0.99988 at 1, 8 and 600 rows, layers 0 and 3.
+  - **Speed is still open** (cold-cache times, not benchmarks): 0.14–0.19 ms at 1 row, 1.3–2.4 ms at 8 rows, 15–21 ms at 600 rows.
+    - 8 rows looks slow on the sorted path: 64 pairs, mostly 1-row tiles, and a one-threadgroup sort. Try `expert_qmv` up to 16 rows.
+    - Prefill: measure TFLOPS against the roofline once the GPU is free.
 - [ ] **Gated DeltaNet with Qwen4 shapes:** 16 key / 32 value heads of 128, and a `sigmoid` output gate (a new variant of `normalize_and_gate`). **Check:** the output, conv state and recurrent state of layer 0, after one chunk, after 2 chunks, and after each decode step.
 - [ ] **Full attention with Qwen4 shapes:** 16 query / 2 KV heads, head_dim 256, the gate inside `q_proj`, RoPE on 64 of 256 dims with θ = 1e7. Context ≤ 2048, so this is plain causal attention. **Check:** layer 3's `Attention` output and K/V pages on the 600-token prompt, prefill and decode.
 - [ ] **QSA indexer:**

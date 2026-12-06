@@ -182,6 +182,11 @@ void GpuOps::load_kernels() {
     hyper_mix_kernel = pipeline(@"hyper_mix");
     hyper_inject_kernel = pipeline(@"hyper_inject");
     route_kernel = pipeline(@"route");
+    expert_qmv_kernel = pipeline(@"expert_qmv");
+    gather_qmm_kernel = pipeline(@"gather_qmm_rhs", {{201, true}, {202, true}});  // align_N, align_K (checked at load)
+    sort_pairs_kernel = pipeline(@"sort_pairs");
+    gather_pair_rows_kernel = pipeline(@"gather_pair_rows");
+    combine_experts_kernel = pipeline(@"combine_experts");
 
     // full attention: kernel names fix head_dim 256 (bf16)
     if (!spec.full_layers().empty() && spec.head_dim != 256)
@@ -245,6 +250,21 @@ GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& pref
             spec.experts > 256 || spec.experts_per_token > 16 || spec.hidden > 4096)
             throw std::runtime_error(prefix + "mlp.gate: route kernel takes bf16 [<= 256, <= 4096], top <= 16");
         layer.router = tensor_at("mlp.gate.weight");
+        auto stacked = [&](const std::string& name) {  // [experts, out, in]: one expert's shape, experts back to back
+            const auto packed = weights[prefix + name + ".weight"];
+            QuantizedWeights one{tensor_at(name + ".weight"), tensor_at(name + ".scales"), tensor_at(name + ".biases"),
+                                 (int)packed.t.shape[1], (int)packed.t.shape[2] * 8};
+            if (packed.t.dtype != "U32" || packed.t.shape[0] != spec.experts || one.in_size % 512 || one.out_size % 32)
+                throw std::runtime_error(prefix + name + ": expert kernels take 4-bit [experts, N % 32, K % 512]");
+            return one;
+        };
+        layer.experts_gate = stacked("mlp.switch_mlp.gate_proj");
+        layer.experts_up = stacked("mlp.switch_mlp.up_proj");
+        layer.experts_down = stacked("mlp.switch_mlp.down_proj");
+        layer.shared_gate = weights_at("mlp.shared_expert.gate_proj");
+        layer.shared_up = weights_at("mlp.shared_expert.up_proj");
+        layer.shared_down = weights_at("mlp.shared_expert.down_proj");
+        layer.shared_expert_gate = weights_at("mlp.shared_expert_gate");
     }
     if (!layer.is_linear) {
         layer.attention_output = weights_at("self_attn.o_proj");
@@ -306,6 +326,19 @@ Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
         ws.router_logits = mem.buffer((size_t)ws.max_rows * spec.experts * sizeof(float));
         ws.expert_ids = mem.buffer((size_t)ws.max_rows * spec.experts_per_token * sizeof(int32_t));
         ws.expert_weights = mem.buffer((size_t)ws.max_rows * spec.experts_per_token * sizeof(float));
+        const size_t pairs = (size_t)ws.max_rows * spec.experts_per_token;
+        const int width = layers[0].experts_gate.out_size, shared_width = layers[0].shared_gate.out_size;
+        ws.expert_rows = mem.buffer(pairs * spec.hidden * ELEM);
+        ws.expert_gate = mem.buffer(pairs * width * ELEM);
+        ws.expert_up = mem.buffer(pairs * width * ELEM);
+        ws.expert_out = mem.buffer(pairs * spec.hidden * ELEM);
+        ws.expert_offsets = mem.buffer(spec.experts * sizeof(int32_t));
+        ws.expert_order = mem.buffer(pairs * sizeof(int32_t));
+        ws.expert_position = mem.buffer(pairs * sizeof(int32_t));
+        ws.shared_out = mem.buffer(row_bytes * spec.hidden);
+        ws.shared_scale = mem.buffer(std::max<size_t>(row_bytes, 16));
+        if (ws.gate_values.length < row_bytes * shared_width) ws.gate_values = mem.buffer(row_bytes * shared_width);
+        if (ws.up_values.length < row_bytes * shared_width) ws.up_values = mem.buffer(row_bytes * shared_width);
     }
     size_t merged_query_key_value_size = 0, merged_linear_size = 0;
     for (const Layer& layer : layers) {
@@ -558,6 +591,64 @@ void GpuOps::route(int i, Workspace& ws) {
     set_buffer(encoder, {ws.expert_weights}, 4), set_value(encoder, spec.hidden, 5), set_value(encoder, spec.experts, 6);
     set_value(encoder, spec.experts_per_token, 7);
     before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// SwitchGLU's gate / up / down for every (row, pick) pair: few rows by expert_qmv on the pairs in order, more sorted
+// by expert through gather_qmm_rhs (mlx-lm sorts from 64 pairs, as here: 8 rows of top-8)
+void GpuOps::multiply_experts(const QuantizedWeights& weights, Buf input, Buf output, Workspace& ws, int pairs,
+                              bool sorted, int pairs_per_input) {
+    if (!sorted) {
+        [encoder setComputePipelineState:expert_qmv_kernel];
+        set_buffer(encoder, weights.packed, 0), set_buffer(encoder, weights.scales, 1), set_buffer(encoder, weights.biases, 2);
+        set_buffer(encoder, input, 3), set_buffer(encoder, {ws.expert_ids}, 4), set_buffer(encoder, output, 5);
+        set_value(encoder, weights.in_size, 6), set_value(encoder, weights.out_size, 7), set_value(encoder, pairs_per_input, 8);
+        before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(pairs, weights.out_size / 8, 1)
+                               threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+        return;
+    }
+    [encoder setComputePipelineState:gather_qmm_kernel];
+    set_buffer(encoder, input, 0), set_buffer(encoder, weights.packed, 1), set_buffer(encoder, weights.scales, 2);
+    set_buffer(encoder, weights.biases, 3), set_buffer(encoder, {ws.expert_offsets}, 4), set_buffer(encoder, output, 5);
+    set_value(encoder, pairs, 6), set_value(encoder, weights.out_size, 7), set_value(encoder, weights.in_size, 8);
+    set_value(encoder, spec.experts, 9);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(weights.out_size / 32,
+                                                                  std::min(pairs, (pairs + 15) / 16 + spec.experts - 1), 1)
+                           threadsPerThreadgroup:MTLSizeMake(32, 2, 1)];
+}
+
+void GpuOps::experts(int i, Workspace& ws) {
+    const int rows = rows_of(ws), top_k = spec.experts_per_token, pairs = rows * top_k, hidden = spec.hidden;
+    const Layer& layer = layers.at(i);
+    const int width = layer.experts_gate.out_size, shared_width = layer.shared_gate.out_size;
+    const bool sorted = pairs >= 64;
+    Buf input = {ws.normalized};
+    if (sorted) {
+        [encoder setComputePipelineState:sort_pairs_kernel];
+        set_buffer(encoder, {ws.expert_ids}, 0), set_buffer(encoder, {ws.expert_offsets}, 1);
+        set_buffer(encoder, {ws.expert_order}, 2), set_buffer(encoder, {ws.expert_position}, 3), set_value(encoder, pairs, 4);
+        before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(spec.experts, 1, 1)];
+        [encoder setComputePipelineState:gather_pair_rows_kernel];
+        set_buffer(encoder, {ws.normalized}, 0), set_buffer(encoder, {ws.expert_order}, 1);
+        set_buffer(encoder, {ws.expert_rows}, 2), set_value(encoder, top_k, 3);
+        before_dispatch(), [encoder dispatchThreads:MTLSizeMake(hidden, pairs, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        input = {ws.expert_rows};
+    }
+    multiply_experts(layer.experts_gate, input, {ws.expert_gate}, ws, pairs, sorted, top_k);
+    multiply_experts(layer.experts_up, input, {ws.expert_up}, ws, pairs, sorted, top_k);
+    activate_gate({ws.expert_gate}, {ws.expert_up}, {ws.expert_gate}, (size_t)pairs * width);
+    multiply_experts(layer.experts_down, {ws.expert_gate}, {ws.expert_out}, ws, pairs, sorted, 1);
+    // the shared expert and its gate
+    multiply_weights(layer.shared_gate, {ws.normalized}, {ws.gate_values}, rows);
+    multiply_weights(layer.shared_up, {ws.normalized}, {ws.up_values}, rows);
+    activate_gate({ws.gate_values}, {ws.up_values}, {ws.gate_values}, (size_t)rows * shared_width);
+    multiply_weights(layer.shared_down, {ws.gate_values}, {ws.shared_out}, rows);
+    multiply_weights(layer.shared_expert_gate, {ws.normalized}, {ws.shared_scale}, rows);
+    [encoder setComputePipelineState:combine_experts_kernel];
+    set_buffer(encoder, {ws.expert_out}, 0), set_buffer(encoder, {ws.expert_weights}, 1);
+    set_buffer(encoder, {ws.expert_position}, 2), set_buffer(encoder, {ws.shared_out}, 3);
+    set_buffer(encoder, {ws.shared_scale}, 4), set_buffer(encoder, {ws.projected}, 5);
+    set_value(encoder, top_k, 6), set_value(encoder, (int)sorted, 7);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(hidden, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void GpuOps::mix_final_streams(Workspace& ws) { mix_streams(mixer, {ws.normalized}, {}, ws, rows_of(ws)); }
