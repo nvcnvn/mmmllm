@@ -170,6 +170,10 @@ public:
     const uint16_t* ngram_embedding(uint64_t step) const {
         return (const uint16_t*)workspaces[step % 2].ngram_embedding.contents;
     }
+    // tests: step `step`'s lm_head scores ([rows, vocab] bf16), until step + 2 is submitted
+    const uint16_t* next_token_scores(uint64_t step) const {
+        return (const uint16_t*)workspaces[step % 2].next_token_scores.contents;
+    }
 
 private:
     GpuOps& ops;

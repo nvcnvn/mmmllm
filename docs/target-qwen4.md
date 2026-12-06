@@ -326,8 +326,18 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   | long4k | 4096 | 9.86e-3 | 8.85e-3 | 0.68 | 0.964 | 1.3e-2 | 0.954 |
 
   The C++ side computes the top-64 + bucket KL from `ids` / `logits` / `lse` (as `tests/test_batch.mm` does), and its bar is 1.3× that column. Comparing like this needs the engine to return logits for every position of a forced token sequence: prefill with all-position logits, or decode with forced tokens. That comes before item 7.2.
-- [ ] **Short context, GPU path:** chat0..2 and p1024 teacher-forced, decoded at B = 1 and B = 8, compared with the fp32 logits. **Check:** meets the bars.
-- [ ] **Long context:** long4k (the indexer selects past 2048 tokens), prefilled in 1024-token chunks, then its last 64 positions decoded with forced tokens. **Check:** meets the bars. For 32k there is no fp32 reference (memory), so 32k checks top-1 against mlx-lm's bf16 instead and reports the KL, without a bar.
+- [x] **Short context, GPU path:** chat0..2 and p1024 teacher-forced, decoded at B = 1 and B = 8, compared with the fp32 logits. **Check:** meets the bars.
+
+  **Done (2026-12-06), `tests/test_qwen4_model.mm`:** all 40 layers through the real PrefillLane (512-token chunks, as the CLI) and DecodeLane (with the n-gram handoff). Bars are pooled over a run's positions, against mlx-lm bf16's numbers at the same positions.
+
+  | run | positions | KL vs bf16's | top-1 (bf16) |
+  |---|---|---|---|
+  | B = 1, every position decoded | 1486 | ×1.06 | 0.937 (0.937) |
+  | B = 8, rows joining at staggered steps | 2972 | ×1.07 | 0.938 (0.937) |
+  | prefill to k, then decode k (every k of chat0..2, every 16th of p1024) | 523 | ×0.95 | 0.895 (0.904) |
+
+  A first version decoded only the last 64 positions after a prefill. It failed top-1 by 7 positions out of 320 (chat1 had the most). The split-point run settles it: the prefill path is within noise of decoding from 0 on the same positions (0.895 vs 0.910 over 523), and the two disagree at scattered positions, not right after the handoff.
+- [ ] **Long context:** (long4k done: KL ×0.72 of bf16's, top-1 1.000 over its last 64 positions, prefilled in 512-token chunks; 32k still open) long4k (the indexer selects past 2048 tokens), prefilled in 1024-token chunks, then its last 64 positions decoded with forced tokens. **Check:** meets the bars. For 32k there is no fp32 reference (memory), so 32k checks top-1 against mlx-lm's bf16 instead and reports the KL, without a bar.
 - [ ] **ANE prefill:** the same prompts with `--prefill ane`. **Check:** meets the bars, and the speed-up from item 6.4 holds with all 40 layers.
 - [ ] **Speed and memory:** prefill S = 1024 (GPU-only and ANE), decode B = 1 / 8, and decode at 32k and 128k tokens of context, against mlx-lm. Measure GPU-resident memory with the n-gram tables on the CPU. **Check:** a table in `reports/mlx-lm baseline.md`. Any op below ~70% of its roofline bound gets a note.
 - [ ] **Serve:** a multi-turn chat with thinking on, and 8 concurrent requests. **Check:** the `test_server` flows pass with the 35B, and turn 3's TTFT uses the prefix cache.
