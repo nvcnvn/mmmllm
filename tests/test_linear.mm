@@ -1,5 +1,5 @@
-// apply_attention(i) check for linear-attention layers: replay the golden trace (prefill0..2, decode0..2 at 2 requests)
-// through GpuOps::apply_attention with each request's state span on scattered, out-of-order arena units, layer by
+// gated_delta(i) check: replay the golden trace (prefill0..2, decode0..2 at 2 requests)
+// through GpuOps::gated_delta with each request's state span on scattered, out-of-order arena units, layer by
 // layer, from golden qkv / z / b / a (query_key_value, output_gate, update_rate_input, decay_input). Compares
 // workspace.attention_result with <call>/LNN/attn/o and, after each call, the request's conv and delta state with
 // <call>/rB/LNN/conv, delta. Decode calls run with 5 requests: both requests, copies of them on other units (rows must
@@ -147,7 +147,7 @@ struct LinearTest {
         rows.push_back({0, 0, {}, state_units[4]}), call.source_row.push_back(0), call.run_request.push_back(4);
     }
 
-    // apply_attention(layer) on golden inputs; the attention result against golden, copied rows against their originals
+    // gated_delta(layer) on golden inputs; the attention result against golden, copied rows against their originals
     void check_layer(const Call& call, int layer) {
         char layer_name[8];
         snprintf(layer_name, sizeof layer_name, "L%02d", layer);
@@ -158,7 +158,7 @@ struct LinearTest {
         load(prefix + "dense/b", workspace.update_rate_input, call.source_row);
         load(prefix + "dense/a", workspace.decay_input, call.source_row);
         @autoreleasepool {
-            mllm::encode_and_wait(queue, workspace, [&] { ops.apply_attention(layer, workspace); });
+            mllm::encode_and_wait(queue, workspace, [&] { ops.gated_delta(layer, workspace); });
         }
         const mllm::Tensor& want = trace.at(prefix + "attn/o");
         const uint8_t* got = (const uint8_t*)workspace.attention_result.contents;
@@ -200,7 +200,7 @@ int main() {
     mllm::Memory memory(model, device, std::max<size_t>(256 << 20, mllm::Memory::arena_for(model, 5, 0)));  // 5 state spans
     const int chunk = golden_spec["chunk"], max_batch = 5, max_rows = std::max(chunk, max_batch);
     mllm::GpuOps ops(memory, weights);
-    ops.merge_projections = false;  // the fields are loaded here, not left by apply_weights' merged one-row multiplies
+    ops.merge_projections = false;  // the fields are loaded here, not left by the weight steps' merged one-row multiplies
     mllm::Workspace workspace = ops.workspace(chunk, max_batch, 1024);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     mllm::StepTables tables = memory.step_tables(max_rows);

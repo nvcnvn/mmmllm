@@ -1,5 +1,5 @@
-// apply_attention(i) check for full-attention layers: replay the golden trace (prefill0..2, decode0..2 at 2 requests)
-// through GpuOps::apply_attention with each request's pages on scattered arena slots, layer by layer, from golden
+// full_attention(i) check: replay the golden trace (prefill0..2, decode0..2 at 2 requests)
+// through GpuOps::full_attention with each request's pages on scattered arena slots, layer by layer, from golden
 // query / key / value / query_gate. Compares workspace.attention_result with <call>/LNN/attn/o and, after each call, the
 // request's key / value pages with <call>/rB/LNN/k, v. Decode calls run a second time with 4 requests (both requests
 // plus copies of them on other slots): every row must equal the 2-request run. Then attn.safetensors
@@ -119,7 +119,7 @@ struct AttentionTest {
 
     void run_attention(int layer) {
         @autoreleasepool {
-            mllm::encode_and_wait(queue, workspace, [&] { ops.apply_attention(layer, workspace); });
+            mllm::encode_and_wait(queue, workspace, [&] { ops.full_attention(layer, workspace); });
         }
     }
 
@@ -234,7 +234,7 @@ struct AttentionTest {
                        source + ((size_t)head * total_tokens + token) * head_dim * 2, head_dim * 2);
     }
 
-    // Loads the rows' inputs and pages, runs apply_attention, checks the attention result and keys / values per row.
+    // Loads the rows' inputs and pages, runs full_attention, checks the attention result and keys / values per row.
     // within_tolerance: the attention result within max |o| / 64 instead of bit-exact
     void sweep(const mllm::Safetensors& sweep_file, const std::vector<SweepRow>& rows, bool within_tolerance = false) {
         const auto full = model.full_layers();
@@ -277,12 +277,12 @@ static int run_assert_mode(const std::string& mode, const mllm::ModelSpec& model
         std::vector<uint32_t> pages = {0, 1, 2, 3, 4};
         workspace.request_count = 1, workspace.tokens_per_request = 9;
         tables.write(table, {{100, 5, pages}});
-        ops.apply_attention(model.full_layers()[0], workspace);
+        ops.full_attention(model.full_layers()[0], workspace);
     }
     if (mode == "nostate") {  // a linear layer with a table written without state units
         tables.write(table, {{0, 1, std::vector<uint32_t>{0}}});
         workspace.request_count = 1, workspace.tokens_per_request = 1;
-        ops.apply_attention(model.linear_layers()[0], workspace);
+        ops.gated_delta(model.linear_layers()[0], workspace);
     }
     if (mode == "slot")  // a slot past the arena
         tables.write(table, {{0, 1, std::vector<uint32_t>{memory.arena.n_units}}});
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
     mllm::Memory memory(model, device, std::max<size_t>(128 << 20, mllm::Memory::arena_for(model, 1, 9216)));  // the sweep's 9128 tokens
     const int chunk = 128, max_batch = 4, max_rows = std::max(chunk, max_batch);  // the sweep's longest chunk
     mllm::GpuOps ops(memory, weights);
-    ops.merge_projections = false;  // the fields are loaded here, not left by apply_weights' merged one-row multiplies
+    ops.merge_projections = false;  // the fields are loaded here, not left by the weight steps' merged one-row multiplies
     mllm::Workspace workspace = ops.workspace(chunk, max_batch, 9216);
     id<MTLCommandQueue> queue = [device newCommandQueue];
     mllm::StepTables tables = memory.step_tables(max_rows);

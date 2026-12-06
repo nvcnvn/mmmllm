@@ -102,7 +102,7 @@ void mllm::GpuOpsTest::check_norms() {
     const uint16_t* gate_values = values(second);
     for (bool gated : {false, true}) {
         int rows = 64, width = gated ? model.linear_value_dim : model.hidden;
-        Buf weight = gated ? Buf{layer_0_norm.buffer, layer_0_norm.offset} : ops.final_norm;
+        Buf weight = gated ? Buf{layer_0_norm.buffer, layer_0_norm.offset} : ops.final_norm_weight;
         fill(input, (size_t)rows * width, 3), fill(second, (size_t)rows * width, 2);
         std::vector<double> want((size_t)rows * width);
         for (int row = 0; row < rows; row++) {

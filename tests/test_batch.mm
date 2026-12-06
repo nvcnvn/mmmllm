@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "golden.h"
+#include "program.h"
 #include "lanes.h"
 
 using namespace mllm;
@@ -89,11 +90,7 @@ struct BatchTest {
     }
 
     void encode_decode_step() {
-        const int layers = model.n_layers();
-        for (int i = 0; i <= layers; i++) {
-            ops.apply_weights(i, workspace);
-            if (i < layers) ops.apply_attention(i, workspace);
-        }
+        mllm::encode_segments(ops, workspace, mllm::program_of(model), 0, model.n_layers() + 1);
         ops.pick_next_tokens(workspace);
     }
 

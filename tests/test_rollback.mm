@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "golden.h"
+#include "program.h"
 #include "lanes.h"
 
 constexpr int PREFIX = 40, DRAFTS = mllm::DecodeLane::DRAFTS, ROWS = DRAFTS + 1, AFTER = 2;
@@ -40,6 +41,7 @@ int main() {
     assert(unit <= memory.arena.n_units);
     uint8_t* arena = (uint8_t*)memory.arena_buffer.contents;
     const int layer_count = model.n_layers(), vocab = model.vocab_size;
+    const mllm::Program program = mllm::program_of(model);
 
     auto pass = [&](const std::vector<int>& tokens, int pos, const std::vector<uint32_t>& state, bool verify) {
         const int n = (int)tokens.size();
@@ -47,8 +49,7 @@ int main() {
         ws.request_count = 1, ws.tokens_per_request = n, ws.step_table = tables.copies[0], ws.checkpoint_states = verify;
         tables.write(ws.step_table, {{pos, n, pages, state}});
         mllm::encode_and_wait(queue, ws, [&] {
-            for (int layer = 0; layer < layer_count; layer++) ops.apply_weights(layer, ws), ops.apply_attention(layer, ws);
-            ops.apply_weights(layer_count, ws);
+            mllm::encode_segments(ops, ws, program, 0, layer_count + 1);
             if (pos + n <= PREFIX) return;  // the prefix: no scores
             ws.request_count = n, ws.tokens_per_request = 1;  // lm_head + argmax on every row
             ops.pick_next_tokens(ws);

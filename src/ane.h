@@ -1,4 +1,4 @@
-// AneOps: GpuOps::apply_weights on the Neural Engine with no weight copy of its own (target-27b.md §5). Prefill only.
+// AneOps: a segment's weight steps (program.h) on the Neural Engine with no weight copy of its own (target-27b.md §5). Prefill only.
 //
 // One Core ML model ("block") per block kind (the previous layer's kind, this layer's: none_linear, linear_full, ...)
 // and chunk size, built by Python (ane.py build: <cache>/ane/<model_key>/shared_S<chunk size>/<kind>/{model.mlmodelc,

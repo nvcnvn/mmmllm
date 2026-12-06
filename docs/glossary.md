@@ -67,8 +67,8 @@ GpuOps' constructor loads each field from its model-file key; that is the one pl
 
 | Now | Was |
 |---|---|
-| `GpuOps::apply_weights(layer)` | `dense(i)`: everything between two attentions that multiplies by weights |
-| `GpuOps::apply_attention(layer)` | `attn(i)`: everything that reads or writes the arena (KV pages, state) |
+| `encode_weight_steps(program, i)` (program.h) | `dense(i)`: everything between two attentions that multiplies by weights |
+| `encode_arena_steps(program, i)` | `attn(i)`: everything that reads or writes the arena (KV pages, state) |
 | `pick_next_tokens`, `next_tokens`, `sample_tokens`, `greedy_tokens` | `lm_head`, `ids`, `sample`, `argmax` |
 | `feed_previous_tokens`, `look_up_embeddings` | `feed_tokens`, `embed` |
 | `normalize`, `normalize_and_gate`, `multiply_weights`, `activate_gate` | `rms_norm`, `gated_rms_norm`, `linear`, `swiglu` |

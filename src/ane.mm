@@ -42,7 +42,7 @@ static std::runtime_error missing_block_error(const std::string& dir, const std:
 AneOps::AneOps(GpuOps& engine_gpu, Memory& memory, int chunk_size)
     : S(chunk_size), gpu(engine_gpu), copy_from_surface_pipeline(engine_gpu.pipeline(@"from_rows")),
       copy_to_surface_pipeline(engine_gpu.pipeline(@"to_rows")), dequantize_pipeline(engine_gpu.pipeline(@"dequant_q4")) {
-    // apply_weights runs here and writes every workspace field: apply_attention must read those, not merged outputs
+    // the weight steps run here and write every workspace field: the arena steps must read those, not merged outputs
     this->gpu.merge_projections = false;
     const ModelSpec& model = memory.spec;
     if (S % 32 || S < 32) throw std::invalid_argument("ANE: chunk must be a multiple of 32");

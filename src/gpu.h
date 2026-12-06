@@ -1,5 +1,5 @@
-// GpuOps: apply_weights(i), apply_attention(i), pick_next_tokens and sampling on Metal (py/mllm/gpu.py: dense, attn,
-// lm_head; Python samples on the CPU). Kernels are MLX's (src/vendor/mlx), dispatched the way MLX v0.32.4 dispatches
+// GpuOps: one op per kind of step a model's layers are made of (program.h lists them per model), pick_next_tokens and
+// sampling on Metal (py/mllm/gpu.py: dense, attn, lm_head; Python samples on the CPU). Kernels are MLX's (src/vendor/mlx), dispatched the way MLX v0.32.4 dispatches
 // them, so results match mlx-lm bit for bit.
 #pragma once
 #import <Metal/Metal.h>
@@ -41,22 +41,28 @@ public:
     // mem.workspace(chunk, max_batch) plus GpuOps' scratch, sized for max_ctx tokens per request. One per lane.
     Workspace workspace(int chunk, int max_batch, int max_ctx);
 
-    // Every op below encodes into ws.encoder and uses ws's scratch.
-    // All the big weight multiplies between apply_attention(i - 1) and apply_attention(i), i = 0 .. n_layers, over
-    // ws.request_count * ws.tokens_per_request rows. Fields as in gpu.py, except query, key, value are row-major
-    // [requests, tokens, heads, head_dim] (gpu.py's [requests, heads, tokens, head_dim] transpose is only for MLX's
-    // attention kernel).
-    void apply_weights(int i, Workspace& ws);
+    // Every op below encodes into ws.encoder and uses ws's scratch, over ws.request_count * ws.tokens_per_request rows.
+    // The steps (program.h Op), layer i's weights. Weight steps: fields as in gpu.py, except query, key, value are
+    // row-major [requests, tokens, heads, head_dim] (gpu.py's [requests, heads, tokens, head_dim] transpose is only for
+    // MLX's attention kernel).
+    void embed(Workspace& ws);                             // token_ids -> residual
+    void full_attention_inputs(int i, Workspace& ws);    // residual -> normalized -> query, query_gate, key, value
+    void linear_attention_inputs(int i, Workspace& ws);  // residual -> normalized -> query_key_value, output_gate,
+                                                         // update_rate_input, decay_input
+    void attention_output(int i, Workspace& ws);         // after_attention = residual + o_proj(attention_result)
+    void dense_mlp(int i, Workspace& ws);                // residual = after_attention + SwiGLU(norm(after_attention))
+    void final_norm(Workspace& ws);                      // residual, in place
 
-    // Everything of layer i that touches the arena (gpu.py attn): ws.query / key / value / query_gate of
-    // ws.request_count rows x ws.tokens_per_request tokens -> ws.attention_result [requests, tokens, heads * head_dim].
-    // ws.step_table: this step's StepTables copy (row b = ws row b); only each row's n valid tokens are written.
-    // Full layers: RoPE, keys / values into pages, attention over pos + n keys, * sigmoid(query_gate).
-    // Linear layers: ws.query_key_value / output_gate / update_rate_input / decay_input -> conv (its state updated in
-    // the row's state span), gated delta rule (state updated in place), gated RMSNorm -> ws.attention_result
-    // [requests, tokens, linear_value_heads * linear_value_dim]; ws.query_key_value is overwritten.
-    // Rows may differ in pos and pages; more than one request needs tokens_per_request == 1 (decode).
-    void apply_attention(int i, Workspace& ws);
+    // Arena steps (gpu.py attn): ws.query / key / value / query_gate of ws.request_count rows x ws.tokens_per_request
+    // tokens -> ws.attention_result [requests, tokens, heads * head_dim]. ws.step_table: this step's StepTables copy
+    // (row b = ws row b); only each row's n valid tokens are written. Rows may differ in pos and pages; more than one
+    // request needs tokens_per_request == 1 (decode).
+    // full_attention: RoPE, keys / values into pages, attention over pos + n keys, * sigmoid(query_gate).
+    void full_attention(int i, Workspace& ws);
+    // gated_delta: ws.query_key_value / output_gate / update_rate_input / decay_input -> conv (its state updated in the
+    // row's state span), gated delta rule (state updated in place), gated RMSNorm -> ws.attention_result [requests,
+    // tokens, linear_value_heads * linear_value_dim]; ws.query_key_value is overwritten.
+    void gated_delta(int i, Workspace& ws);
 
     // gpu.py lm_head and sample: scores of ws.residual's request_count rows (decode, one token each: prefill never
     // samples) -> ws.next_token_scores [requests, vocab_size] bf16, then each row's token -> ws.next_token_ids:
@@ -72,7 +78,7 @@ public:
 
     // Decode only, no Python counterpart (Python never runs ahead):
     // ws.token_ids[b] = previous_token_ids[source_rows[b]] for source_rows[b] >= 0, so a greedy row's next step is
-    // encoded before the CPU has seen its token. Encode it before apply_weights(0).
+    // encoded before the CPU has seen its token. Encode it before the embed step.
     void feed_previous_tokens(Workspace& ws, id<MTLBuffer> previous_token_ids, const std::vector<int>& source_rows);
 
     // The MTP draft head (spec.mtp; docs/speculative.md), no Python counterpart (tools/spec/accept.py has MLX's).
@@ -95,7 +101,8 @@ private:
     friend struct GpuOpsTest;  // tests and bench-ops reach the kernel helpers below (Metal types, rule 1)
     friend class AneOps;       // look_up_embeddings and pipeline() for the ANE path
 
-    // The kernels apply_weights() is made of. Encoded into the current command buffer.
+    int rows_of(const Workspace& ws);  // begin(ws), then its row count
+    // The kernels the steps are made of. Encoded into the current command buffer.
     void look_up_embeddings(Buf token_ids, Buf output, int rows);
     // output may be input; weight_stride 0: one weight for all (mx.fast.rms_norm without weight).
     // ponytail: eps default = rms_norm_eps, 1e-6 for every Qwen3.5 (mlx-lm reads config.json); add it to ModelSpec
@@ -139,9 +146,10 @@ private:
     QuantizedWeights mtp_fc;
     Buf mtp_norm_embedding, mtp_norm_hidden, mtp_norm;
 
-    // apply_weights' two halves: the rest of layer i - 1 after its attention, then layer i up to its attention
-    void finish_layer(const Layer& previous, Workspace& ws, int rows);
+    // a layer's steps (the MTP head's layer too): up to its attention, then the rest
     void start_layer(const Layer& layer, Workspace& ws, int rows);
+    void add_attention_output(const Layer& previous, Workspace& ws, int rows);
+    void add_feed_forward(const Layer& previous, Workspace& ws, int rows);
 
     void full_attention(const Layer& layer, Workspace& ws);
     void rotate_positions(id<MTLBuffer> heads_buffer, int heads, const Workspace& ws);
@@ -156,7 +164,7 @@ private:
 
     QuantizedWeights embed_tokens;
     QuantizedWeights lm;  // language_model.lm_head, or embed_tokens when tied (Qwen3.5 <= 9B: embed_tokens.as_linear)
-    Buf final_norm;
+    Buf final_norm_weight;
 
     void elementwise(id<MTLComputePipelineState> kernel, Buf first, Buf second, Buf output, size_t count);
     id<MTLComputePipelineState> pipeline(NSString* name, MTLFunctionConstantValues* constants = nil);
@@ -228,9 +236,9 @@ private:
     }
 
 public:
-    // apply_weights(i) on one row runs each Layer's merged multiplies: one output row [part | part ...] in
+    // The weight steps on one row run each Layer's merged multiplies: one output row [part | part ...] in
     // ws.query_key_value (merged_linear_projections), ws.query_and_gate (merged_query_key_value) or ws.gate_values
-    // (merged_gate_up), and apply_attention(i) reads output_gate / update_rate / decay / value as slices of it.
+    // (merged_gate_up), and the arena steps read output_gate / update_rate / decay / value as slices of it.
     // multiply_one_row computes each output from its own weight row the same way for any out_size, so the values equal
     // the separate multiplies'. False in AneOps' copy (the ANE writes each workspace field) and in tests that load the
     // fields themselves.

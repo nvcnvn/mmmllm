@@ -1,4 +1,4 @@
-// pick_next_tokens + sampling. (1) golden decode0..2: workspace.residual after apply_weights(layers) -> next-token
+// pick_next_tokens + sampling. (1) golden decode0..2: workspace.residual after the last segment -> next-token
 // scores and greedy ids equal decodeN/logits, decodeN/argmax. (2) lm_head.safetensors: the quantized multiply at
 // out_size = vocab_size for 1..16 rows (MLX switches kernels by row count) bit-exact at 1..6 and 13..16 rows, by
 // tolerance at 7..12 (qmm_t_decode), rows past the row count untouched, the greedy token = the lowest index of the

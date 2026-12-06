@@ -120,7 +120,7 @@ GpuOps::GpuOps(Memory& mem, const Weights& weights) : spec(mem.spec), mem(mem), 
     embed_tokens = quantized_weights(weights, model + "embed_tokens");
     lm = weights.st.tensors.count("language_model.lm_head.weight") ? quantized_weights(weights, "language_model.lm_head")
                                                                    : embed_tokens;
-    final_norm = tensor(weights, model + "norm.weight");
+    final_norm_weight = tensor(weights, model + "norm.weight");
     for (int i = 0, full_layers_so_far = 0; i < spec.n_layers(); i++) {
         const bool linear = spec.kinds[i] == "linear";
         layers.push_back(load_layer(weights, model + "layers." + std::to_string(i) + ".", linear));
@@ -440,19 +440,44 @@ void GpuOps::sum_split_parts(Buf output, int rows, int out_size, int split_count
                            threadsPerThreadgroup:MTLSizeMake(1 << columns_log2, 1 << rows_log2, 1)];
 }
 
-void GpuOps::apply_weights(int i, Workspace& ws) {
+int GpuOps::rows_of(const Workspace& ws) {
     begin(ws);
     const int rows = ws.request_count * ws.tokens_per_request;
-    assert(rows > 0 && rows <= ws.max_rows && i >= 0 && i <= spec.n_layers());
-    if (i == 0)
-        look_up_embeddings({ws.token_ids}, {ws.residual}, rows);
-    else
-        finish_layer(layers[i - 1], ws, rows);
-    if (i == spec.n_layers()) {
-        normalize(final_norm, {ws.residual}, {ws.residual}, rows, spec.hidden);
-        return;
-    }
-    start_layer(layers[i], ws, rows);
+    assert(rows > 0 && rows <= ws.max_rows);
+    return rows;
+}
+
+void GpuOps::embed(Workspace& ws) { look_up_embeddings({ws.token_ids}, {ws.residual}, rows_of(ws)); }
+
+void GpuOps::full_attention_inputs(int i, Workspace& ws) {
+    assert(!layers.at(i).is_linear);
+    start_layer(layers[i], ws, rows_of(ws));
+}
+
+void GpuOps::linear_attention_inputs(int i, Workspace& ws) {
+    assert(layers.at(i).is_linear);
+    start_layer(layers[i], ws, rows_of(ws));
+}
+
+void GpuOps::attention_output(int i, Workspace& ws) { add_attention_output(layers.at(i), ws, rows_of(ws)); }
+
+void GpuOps::dense_mlp(int i, Workspace& ws) { add_feed_forward(layers.at(i), ws, rows_of(ws)); }
+
+void GpuOps::final_norm(Workspace& ws) {
+    const int rows = rows_of(ws);
+    normalize(final_norm_weight, {ws.residual}, {ws.residual}, rows, spec.hidden);
+}
+
+void GpuOps::full_attention(int i, Workspace& ws) {
+    begin(ws);
+    assert(!layers.at(i).is_linear);
+    full_attention(layers[i], ws);
+}
+
+void GpuOps::gated_delta(int i, Workspace& ws) {
+    begin(ws);
+    assert(layers.at(i).is_linear);
+    linear_attention(i, layers[i], ws);
 }
 
 // tools/spec/accept.py MTP: norm(layer(fc(concatenate([pre_fc_norm_embedding(embed(token)), pre_fc_norm_hidden(hidden)]))))
@@ -475,7 +500,8 @@ void GpuOps::apply_mtp(Workspace& ws, Buf hidden, Buf token_ids) {
     multiply_weights(mtp_fc, {ws.gate_values}, {ws.residual}, rows);
     start_layer(mtp_layer, ws, rows);
     full_attention(mtp_layer, ws);
-    finish_layer(mtp_layer, ws, rows);
+    add_attention_output(mtp_layer, ws, rows);
+    add_feed_forward(mtp_layer, ws, rows);
     normalize(mtp_norm, {ws.residual}, {ws.residual}, rows, width);
 }
 
@@ -498,12 +524,15 @@ void GpuOps::draft_tokens(Workspace& ws, Buf head_output, const std::vector<id<M
     ws.step_table = table, ws.request_count = requests, ws.tokens_per_request = tokens;
 }
 
-// after_attention = residual + attention_output(attention_result); residual = after_attention + feed-forward of
-// feed_forward_norm(after_attention)
-void GpuOps::finish_layer(const Layer& previous, Workspace& ws, int rows) {
-    const int hidden = spec.hidden, gate_size = previous.feed_forward_gate.out_size;
+// after_attention = residual + attention_output(attention_result)
+void GpuOps::add_attention_output(const Layer& previous, Workspace& ws, int rows) {
     multiply_weights(previous.attention_output, {ws.attention_result}, {ws.projected}, rows);
-    add({ws.residual}, {ws.projected}, {ws.after_attention}, (size_t)rows * hidden);
+    add({ws.residual}, {ws.projected}, {ws.after_attention}, (size_t)rows * spec.hidden);
+}
+
+// residual = after_attention + feed-forward of feed_forward_norm(after_attention)
+void GpuOps::add_feed_forward(const Layer& previous, Workspace& ws, int rows) {
+    const int hidden = spec.hidden, gate_size = previous.feed_forward_gate.out_size;
     normalize(previous.feed_forward_norm, {ws.after_attention}, {ws.normalized}, rows, hidden);
     if (merge_projections && rows == 1) {
         multiply_weights(previous.merged_gate_up, {ws.normalized}, {ws.gate_values}, rows);
@@ -599,15 +628,6 @@ void GpuOps::multiply_bf16(bool second_transposed, Buf first, Buf second, Buf ou
                            threadsPerThreadgroup:MTLSizeMake(32, tiles.wn, tiles.wm)];
 }
 
-void GpuOps::apply_attention(int i, Workspace& ws) {
-    begin(ws);
-    assert(i >= 0 && i < spec.n_layers());
-    if (layers[i].is_linear)
-        linear_attention(i, layers[i], ws);
-    else
-        full_attention(layers[i], ws);
-}
-
 // gpu.py _linear, batched: one dispatch per op over all rows (MLX runs them one row at a time; every kernel here
 // computes a row the same way regardless of the request count). Same lane contract as full_attention: one request is
 // a prefill row with ws.tokens_per_request == n, more are decode (one token each, rows with n == 0 skipped).
@@ -625,7 +645,7 @@ void GpuOps::linear_attention(int i, const Layer& layer, Workspace& ws) {
     const uint64_t conv_offset = mem.state_offset(i), delta_offset = conv_offset + mem.conv_bytes;
     // gated_delta_paged reads each lane's 32 floats as one run: runs must not cross a unit
     assert(mem.arena.unit_bytes % 128 == 0 && delta_offset % 128 == 0);
-    // merge_projections: apply_weights wrote [query_key_value | output_gate | update_rate | decay] as one row in
+    // merge_projections: linear_attention_inputs wrote [query_key_value | output_gate | update_rate | decay] as one row in
     // ws.query_key_value
     const bool merged = merge_projections && rows == 1;
     const size_t value_size = (size_t)value_heads * spec.linear_value_dim;
@@ -723,7 +743,7 @@ static float attention_scale(int head_dim) { return 1.0f / std::sqrt((float)head
 // and key, write_kv, fast::scaled_dot_product_attention (sdpa_vector / 2-pass while fused_attention_fits),
 // * sigmoid(query_gate). Lane contract: Python's GPU path never pads, and MLX picks kernels by query length, so
 // ws.tokens_per_request is the row's n_valid when there is one request (prefill; g6's ANE lane converts its padded
-// output to n rows before apply_attention). More requests is decode: one token each, rows with n == 0 are skipped.
+// output to n rows before the arena step). More requests is decode: one token each, rows with n == 0 are skipped.
 void GpuOps::full_attention(const Layer& layer, Workspace& ws) {
     const int requests = ws.request_count, tokens = ws.tokens_per_request, heads = spec.query_heads,
               head_dim = spec.head_dim;
@@ -771,7 +791,7 @@ void GpuOps::rotate_positions(id<MTLBuffer> heads_buffer, int heads, const Works
 void GpuOps::write_keys_values(const Layer& layer, Workspace& ws) {
     const int tokens = ws.tokens_per_request, head_dim = spec.head_dim;
     [encoder setComputePipelineState:write_keys_values_kernel];
-    // merge_projections: value is still in apply_weights' [query | gate | key | value] row in ws.query_and_gate
+    // merge_projections: value is still in full_attention_inputs' [query | gate | key | value] row in ws.query_and_gate
     const Buf value = merge_projections && ws.request_count * tokens == 1
                           ? Buf{ws.query_and_gate, (size_t)(layer.query_projection.out_size + layer.key_projection.out_size) * ELEM}
                           : Buf{ws.value};

@@ -1,5 +1,5 @@
 // Whole-stack check: the golden trace (prefill0..2, decode0..2 at 2 requests) runs from tokens only, through
-// apply_weights(0) .. apply_weights(layers) with apply_attention(i) of both kinds in between and pick_next_tokens,
+// every segment of the model's program (program.h) and pick_next_tokens,
 // each call in one command buffer. Every key / value page and linear state is this run's own (prefill builds them).
 // Decode next-token scores and greedy ids must equal golden row by row. Each decode call also runs with 4 requests on
 // copies of both requests (pages and state copied before the call, on other units): its 4 rows must equal the 2-request
@@ -12,6 +12,7 @@
 #include <string>
 
 #include "golden.h"
+#include "program.h"
 #include "lanes.h"
 
 // What every step needs: the GPU ops, their workspace and step table, and each request's arena units
@@ -57,12 +58,8 @@ static void copy_request(Stack& stack, int from, int to) {
 
 // Every layer of one step into the workspace's encoder; decode also picks the next tokens
 static void encode_whole_stack(Stack& stack, bool decode) {
-    const int layers = stack.model.n_layers();
-    for (int i = 0; i <= layers; i++) {
-        if (i == layers && !decode) break;  // prefill never runs apply_weights(layers)
-        stack.ops.apply_weights(i, stack.workspace);
-        if (i < layers) stack.ops.apply_attention(i, stack.workspace);
-    }
+    const int layers = stack.model.n_layers();  // prefill never runs the last segment
+    mllm::encode_segments(stack.ops, stack.workspace, mllm::program_of(stack.model), 0, decode ? layers + 1 : layers);
     if (decode) stack.ops.pick_next_tokens(stack.workspace);
 }
 

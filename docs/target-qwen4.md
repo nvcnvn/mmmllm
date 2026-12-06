@@ -83,7 +83,7 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   Text-only M-RoPE equals plain RoPE, so `mrope_section` is read and ignored. **Check:** `test_spec` gets every field from the Qwen4 `config.json`, and the 0.8B / 9B / 27B specs stay unchanged.
 
   **Done:**
-  - `spec.family` ("qwen3_5" | "qwen4") selects the path, and `GpuOps` refuses Qwen4 until group 4.
+  - `spec.family` ("qwen3_5" | "qwen4") selects the program (`program.mm program_of`). `GpuOps` refuses Qwen4 until group 4.
   - The fields use the C++ names: `hyper_streams`, `hyper_lowrank`, `experts`, `experts_per_token`, `expert_intermediate`, `shared_expert_intermediate`, `indexer_*`, `ngram_*`, `ple_*`, `eos`, `output_gate`.
   - `ple_layers` counts from 0.
   - `rms_norm_eps` (1e-6) and RoPE (θ 1e7, 64 of 256 dims) equal Qwen3.5's, so `gpu.h:101`'s ponytail stays.
@@ -123,6 +123,7 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   *Moved to group 4.* `workspace_estimate` mirrors the workspace buffers by hand, so it waits for item 2.3. The weights side already works: the engine's weights bytes are the cache's tensors, 19.7 GB, without the n-gram tables.
 
 ## 3. GPU kernels and `GpuOps`, one module at a time
+Each module becomes a `GpuOps` op for one step kind (`program.h` `Op`), so `GpuOps` doesn't branch on the model. The model's layer order lives in `program.mm` (item 4.1, docs/models.md).
 Each check runs the module alone on the dumped input (item 0.3) with the real layer weights. It compares against the fp32 output and needs cos ≥ 0.9999. Where the module is a matmul, it prints the time next to `tools/roofline.py`'s bound. The checks live in `tests/test_qwen4.mm`, one `run_<module>()` per item, each runnable alone through `argv[1]`.
 - [ ] **Hyper-connections** (`GatedResidual` + `_inject`, and the final mixer):
   - an RMSNorm per 2048-wide group of the streams;
@@ -166,7 +167,7 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   **Check:** layer 1's `PLELayer` output and conv state, after one chunk, after 2 chunks, and per decode step.
 
 ## 4. Layer and stack (GPU)
-- [ ] Qwen4 layer order in `GpuOps`:
+- [ ] Qwen4's program in `program.mm` (docs/models.md has the sketch):
   1. n-gram (layer 1 only);
   2. `attn_hyper_connection`, then linear or full attention, then inject;
   3. `mlp_hyper_connection`, then MoE, then inject.

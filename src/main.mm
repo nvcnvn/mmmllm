@@ -20,6 +20,7 @@
 #include "safetensors.h"
 #include "engine.h"
 #include "lanes.h"
+#include "program.h"
 #include "server.h"
 #include "spec.h"
 
@@ -178,7 +179,7 @@ void GpuOpsTest::bench_norms(int rows) {
               time, 3.0 * rows * value_heads * value_dim * ELEM, 0, CACHED_NOTE);
 }
 
-// apply_attention: rows on their own pages / state, rotated over sets and layers
+// the arena steps: rows on their own pages / state, rotated over sets and layers
 void GpuOpsTest::bench_attention(int rows, bool decode) {
     const int heads = model.query_heads, key_value_heads = model.key_value_heads, head_dim = model.head_dim;
     const int value_heads = model.linear_value_heads, value_dim = model.linear_value_dim;
@@ -195,7 +196,7 @@ void GpuOpsTest::bench_attention(int rows, bool decode) {
         const int sets = make_table_sets(requests, context - tokens, tokens, false, key_value_bytes, (int)full_layers.size());
         const double time = gpu_seconds([&](int repeat) {
             ws.step_table = table_sets[repeat % sets];
-            ops.apply_attention(full_layers[(repeat / sets) % full_layers.size()], ws);
+            ops.full_attention(full_layers[(repeat / sets) % full_layers.size()], ws);
         });
         print_row("attn full, " + std::to_string(context) + " keys",
                   decode ? std::to_string(requests) + " rows" : "512 queries", time, key_value_bytes + activation_bytes,
@@ -208,7 +209,7 @@ void GpuOpsTest::bench_attention(int rows, bool decode) {
     const int sets = make_table_sets(requests, 0, tokens, true, requests * state_bytes / 2, (int)linear_layers.size());
     const double time = gpu_seconds([&](int repeat) {
         ws.step_table = table_sets[repeat % sets];
-        ops.apply_attention(linear_layers[(repeat / sets) % linear_layers.size()], ws);
+        ops.gated_delta(linear_layers[(repeat / sets) % linear_layers.size()], ws);
     });
     print_row("attn linear (conv, gated delta)", decode ? std::to_string(requests) + " rows" : "512 tokens", time,
               requests * state_bytes + activation_bytes, (double)requests * tokens * linear_flops_per_token,
@@ -222,10 +223,7 @@ double GpuOpsTest::time_decode_step(double& wall_seconds) {
     @autoreleasepool {
         const auto wall_start = SteadyClock::now();
         const double gpu_time = encode_and_wait(queue, ws, [&] {
-            for (int layer = 0; layer <= layers; layer++) {
-                ops.apply_weights(layer, ws);
-                if (layer < layers) ops.apply_attention(layer, ws);
-            }
+            mllm::encode_segments(ops, ws, mllm::program_of(model), 0, layers + 1);
             ops.pick_next_tokens(ws);
         }, true);
         wall_seconds = seconds(SteadyClock::now() - wall_start);
@@ -282,10 +280,7 @@ void GpuOpsTest::bench_verify_step(int tokens) {
         @autoreleasepool {
             const double gpu_time = encode_and_wait(queue, ws, [&] {
                 ws.request_count = 1, ws.tokens_per_request = tokens;
-                for (int layer = 0; layer <= layers; layer++) {
-                    ops.apply_weights(layer, ws);
-                    if (layer < layers) ops.apply_attention(layer, ws);
-                }
+                mllm::encode_segments(ops, ws, mllm::program_of(model), 0, layers + 1);
                 ws.request_count = tokens, ws.tokens_per_request = 1;  // lm_head + argmax on every row
                 ops.pick_next_tokens(ws);
             }, true);
@@ -388,7 +383,7 @@ void GpuOpsTest::bench_ops(const std::string& model_name) {
                   "one threadgroup per row: B threadgroups can't reach full bandwidth");
     }
 
-    // a whole decode step at 512 keys: apply_weights(0 .. layers) with apply_attention of both kinds, then
+    // a whole decode step at 512 keys: every segment of the program, then
     // pick_next_tokens; one command buffer
     printf("\nwhole decode step (embed .. lm_head + argmax in one command buffer), 512 keys per row; "
            "GPU sampling at temp 0.7, top_p 0.9 timed alone; median of 10 steps\n");

@@ -3,8 +3,9 @@
 // lane's MTLSharedEvent (never blocks) and returns finished work. Both lanes live on the engine thread; the GPU
 // time-shares the two queues' command buffers in commit order (g15), it doesn't run them side by side. Lanes never
 // touch the allocator: every unit a work item needs is allocated before submit.
-// With AneOps, PrefillLane runs chunks on a thread of its own (Core ML's predict blocks): per layer, the ANE's
-// apply_weights(i), then the GPU's apply_attention(i) on the lane's queue, two chunks in flight so the ANE runs one
+// Both walk the model's Program (program.h): segment by segment, every step on the GPU. With AneOps, PrefillLane runs
+// chunks on a thread of its own (Core ML's predict blocks): per segment, the ANE runs its weight steps, then the GPU
+// its arena steps on the lane's queue, two chunks in flight so the ANE runs one
 // chunk's weights while the GPU runs the other's attention; the engine sees the same submit / poll / event as on the
 // GPU.
 #pragma once
@@ -23,6 +24,7 @@
 
 #include "ane.h"
 #include "gpu.h"
+#include "program.h"
 
 namespace mllm {
 
@@ -59,7 +61,7 @@ double encode_and_wait(id<MTLCommandQueue> queue, Workspace& workspace, const st
 
 class PrefillLane {
 public:
-    // ane: apply_weights on the Neural Engine (chunk_tokens must be its compiled S), apply_attention with ane->gpu;
+    // ane: weight steps on the Neural Engine (chunk_tokens must be its compiled S), arena steps with ane->gpu;
     // nullptr: all on the GPU
     PrefillLane(GpuOps& ops, Memory& mem, int chunk_tokens, int max_context, AneOps* ane = nullptr);
     ~PrefillLane();
@@ -86,6 +88,7 @@ public:
 private:
     GpuOps& ops;
     Memory& mem;
+    const Program program;
     // By chunk parity (GPU: workspaces[0] only). workspaces[1] has its own inputs and outputs (token_ids, residual,
     // attention_result, query / key / value / query_gate, query_key_value / output_gate / update_rate_input /
     // decay_input); the GPU scratch is workspaces[0]'s: the lane's command buffers run one after another (one queue,
@@ -156,6 +159,7 @@ public:
 private:
     GpuOps& ops;
     Memory& mem;
+    const Program program;
     // by step parity: the CPU writes step N + 1's token_ids and reads N's next_token_ids / next_token_scores meanwhile
     Workspace workspaces[2];
     StepTables step_tables;

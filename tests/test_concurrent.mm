@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "golden.h"
+#include "program.h"
 #include "lanes.h"
 
 using namespace mllm;
@@ -42,11 +43,8 @@ static std::vector<uint16_t> random_bf16(size_t count, std::mt19937& random_engi
 }
 
 // every layer's weights and attention, then the next tokens
-static void encode_decode_step(GpuOps& ops, Workspace& workspace, int layer_count) {
-    for (int layer = 0; layer <= layer_count; layer++) {
-        ops.apply_weights(layer, workspace);
-        if (layer < layer_count) ops.apply_attention(layer, workspace);
-    }
+static void encode_decode_step(GpuOps& ops, Workspace& workspace, const mllm::Program& program) {
+    mllm::encode_segments(ops, workspace, program, 0, (int)program.segments.size());
     ops.pick_next_tokens(workspace);
 }
 
@@ -58,7 +56,7 @@ int main() {
     }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     Weights weights(model.path, device);
-    const int layer_count = model.n_layers();
+    const mllm::Program program = mllm::program_of(model);
     Memory memory(model, device, (size_t)1 << 30);
     GpuOps ops(memory, weights);
     Workspace workspace = ops.workspace(1, 17, 4096);
@@ -81,7 +79,7 @@ int main() {
         // one decode step from the same arena contents; returns its scores followed by the arena bytes
         auto run_step = [&](bool concurrent) {
             memcpy(memory.arena_buffer.contents, initial_arena.data(), arena_bytes);
-            encode_and_wait(queue, workspace, [&] { encode_decode_step(ops, workspace, layer_count); }, concurrent);
+            encode_and_wait(queue, workspace, [&] { encode_decode_step(ops, workspace, program); }, concurrent);
             std::vector<uint8_t> result(score_bytes + arena_bytes);
             memcpy(result.data(), workspace.next_token_scores.contents, score_bytes);
             memcpy(result.data() + score_bytes, memory.arena_buffer.contents, arena_bytes);

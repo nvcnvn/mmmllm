@@ -76,25 +76,18 @@ static id<MTLCommandQueue> new_lane_queue(Memory& mem) {
 // tokens at 128.1-128.2 tok/s chained, 127.7-129.2 as one buffer per chunk (g18).
 static constexpr int LAYERS_PER_BUFFER = 8;
 
-// lanes.py _layers: apply_weights(i) then apply_attention(i) for layers first .. end - 1, into workspace.encoder
-static void encode_layers(GpuOps& ops, Workspace& workspace, int first, int end) {
-    for (int layer = first; layer < end; layer++) {
-        ops.apply_weights(layer, workspace);
-        ops.apply_attention(layer, workspace);
-    }
-}
-
-// Prefill, after a chunk's last layer, with an MTP head: the rest of the last layer and the final norm (the 27B's
-// hidden states), then the head over every row with the token after it (token_ids[1 .. n], PrefillWork::next_token
-// last) -> the head's K/V for the chunk's positions
-static void encode_mtp(GpuOps& ops, Workspace& workspace, int layer_count) {
+// Prefill, after a chunk's last layer, with an MTP head: the last segment (the rest of the last layer and the final
+// norm: the 27B's hidden states), then the head over every row with the token after it (token_ids[1 .. n],
+// PrefillWork::next_token last) -> the head's K/V for the chunk's positions
+static void encode_mtp(GpuOps& ops, Workspace& workspace, const Program& program, int layer_count) {
     if (!ops.has_mtp()) return;
-    ops.apply_weights(layer_count, workspace);
+    encode_segments(ops, workspace, program, layer_count, layer_count + 1);
     ops.apply_mtp(workspace, {workspace.residual}, {workspace.token_ids, sizeof(int32_t)});
 }
 
 PrefillLane::PrefillLane(GpuOps& ops, Memory& mem, int chunk_tokens, int max_context, AneOps* ane)
     : queue(new_lane_queue(mem)), event([mem.device newSharedEvent]), ops(ane ? ane->gpu : ops), mem(mem),
+      program(program_of(mem.spec)),
       workspaces{ops.workspace(chunk_tokens, 1, max_context), {}}, step_tables(mem.step_tables(1, max_context)),
       ane(ane), fence([mem.device newFence]) {
     if (ane && ane->S != chunk_tokens)
@@ -131,7 +124,7 @@ PrefillLane::~PrefillLane() {
 
 // The ANE thread. Turns take the started chunks in rotation, oldest first. A turn waits only for the command buffer
 // its own predict needs (its chunk's last one: it wrote the block's inputs), so the ANE runs one chunk's
-// apply_weights(i) while the GPU runs the other's apply_attention. The older chunk is never behind, so a request's
+// weight steps of segment i while the GPU runs the other's arena steps. The older chunk is never behind, so a request's
 // later chunk commits each layer's attention after its earlier chunk's.
 void PrefillLane::run_ane_thread() {
     std::deque<Chunk> started;  // up to 2, in turn order
@@ -204,8 +197,8 @@ bool PrefillLane::take_turn(Chunk& chunk, const std::deque<Chunk>& others) {
         const int first = chunk.layers_committed, end = std::min(first + LAYERS_PER_BUFFER, layer_count);
         chunk.last_command_buffer =
             encode_and_commit(queue, workspace, [&] {
-                encode_layers(ops, workspace, first, end);
-                if (end == layer_count) encode_mtp(ops, workspace, layer_count);
+                encode_segments(ops, workspace, program, first, end);
+                if (end == layer_count) encode_mtp(ops, workspace, program, layer_count);
             }, false, fence);
         chunk.layers_committed = end;
         return true;
@@ -232,9 +225,9 @@ bool PrefillLane::take_turn(Chunk& chunk, const std::deque<Chunk>& others) {
     // head, on the GPU)
     chunk.last_command_buffer = encode_and_commit(queue, workspace, [&] {
         ane->apply_weights(layer, workspace, surface_set);
-        ops.apply_attention(layer, workspace);
+        encode_arena_steps(ops, workspace, program, layer);
         if (layer + 1 < layer_count) ane->prepare_inputs(layer + 1, workspace, surface_set);
-        else encode_mtp(ops, workspace, layer_count);
+        else encode_mtp(ops, workspace, program, layer_count);
     }, false, fence);
     chunk.layers_committed++;
     return true;
@@ -274,9 +267,8 @@ void PrefillLane::commit_gpu_chunk(Workspace& workspace) {
     for (int first_layer = 0; first_layer < layer_count; first_layer += layers_per_buffer) {
         const bool last_buffer = first_layer + layers_per_buffer >= layer_count;
         gpu_command_buffers.push_back(encode_command_buffer(queue, workspace, [&] {
-            for (int layer = first_layer; layer < std::min(first_layer + layers_per_buffer, layer_count); layer++)
-                ops.apply_weights(layer, workspace), ops.apply_attention(layer, workspace);
-            if (last_buffer) encode_mtp(ops, workspace, layer_count);
+            encode_segments(ops, workspace, program, first_layer, std::min(first_layer + layers_per_buffer, layer_count));
+            if (last_buffer) encode_mtp(ops, workspace, program, layer_count);
         }, false, fence, last_buffer ? event : nil, chunks_committed));
     }
     for (size_t j = 0; j + 1 < gpu_command_buffers.size(); j++) {
@@ -335,6 +327,7 @@ void PrefillLane::throw_if_gpu_chunk_failed() {
 
 DecodeLane::DecodeLane(GpuOps& ops, Memory& mem, int max_batch, int max_context)
     : queue(new_lane_queue(mem)), event([mem.device newSharedEvent]), fence([mem.device newFence]), ops(ops), mem(mem),
+      program(program_of(mem.spec)),
       // with a head, room for a speculative verify's DRAFTS + 1 queries per request (attention's partials)
       workspaces{ops.workspace(ops.has_mtp() ? DRAFTS + 1 : 1, max_batch, max_context),
                  ops.workspace(ops.has_mtp() ? DRAFTS + 1 : 1, max_batch, max_context)},
@@ -369,9 +362,7 @@ void DecodeLane::submit(DecodeWork work) {
         } else {
             if (any_fed)
                 ops.feed_previous_tokens(workspace, workspaces[(work.step + 1) % 2].next_token_ids, source_rows);
-            const int layer_count = mem.spec.n_layers();
-            encode_layers(ops, workspace, 0, layer_count);
-            ops.apply_weights(layer_count, workspace);
+            encode_segments(ops, workspace, program, 0, mem.spec.n_layers() + 1);
             std::vector<SampleParams> sampler_params;
             for (const DecodeRow& row : work.rows) sampler_params.push_back(row.sampler);
             ops.pick_next_tokens(workspace, sampler_params);
@@ -414,8 +405,7 @@ void DecodeLane::encode_round(const DecodeWork& work, Workspace& workspace) {
     workspace.step_table = verify_tables.begin(work.step + 1, event.signaledValue);
     verify_tables.write(workspace.step_table, {{row.pos, rows, row.pages, state_sets}});
     workspace.request_count = 1, workspace.tokens_per_request = rows, workspace.checkpoint_states = true;
-    encode_layers(ops, workspace, 0, layer_count);
-    ops.apply_weights(layer_count, workspace);
+    encode_segments(ops, workspace, program, 0, layer_count + 1);
     workspace.checkpoint_states = false;
     workspace.request_count = rows, workspace.tokens_per_request = 1;  // lm_head and argmax on every row
     ops.pick_next_tokens(workspace);

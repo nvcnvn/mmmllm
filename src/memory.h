@@ -82,7 +82,7 @@ struct Workspace {
     id<MTLBuffer> token_ids, residual, attention_result, query, key, value, query_gate;
     id<MTLBuffer> query_key_value, output_gate, update_rate_input, decay_input;  // linear attention's inputs
     id<MTLBuffer> next_token_scores;  // [max_batch, vocab]
-    // token_ids' shape this step (the lane sets it): apply_weights works on request_count * tokens_per_request rows
+    // token_ids' shape this step (the lane sets it): the steps work on request_count * tokens_per_request rows
     int request_count = 0, tokens_per_request = 0;
     id<MTLBuffer> step_table;  // this step's StepTables copy, row b = workspace row b (the lane sets it)
     // speculative verify (one request, n tokens): linear layers read the row's first state set and write the state

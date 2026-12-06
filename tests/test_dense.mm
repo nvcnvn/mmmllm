@@ -1,6 +1,6 @@
-// apply_weights(i) check: for every apply_weights(i) call in the golden trace (147: prefill never runs
-// apply_weights(layers)), load its inputs from golden (tokens, or the residual from apply_weights(i - 1) and the
-// attention result from apply_attention(i - 1)), run GpuOps::apply_weights, compare every field it wrote.
+// Weight steps check: for every dense(i) call in the golden trace (147: prefill never runs the last segment), load its
+// inputs from golden (tokens, or the residual from dense(i - 1) and the attention result from attn(i - 1)), run segment
+// i's weight steps (program.h encode_weight_steps), compare every field they wrote.
 // Pass: cosine >= 0.99999. Prints per field how many calls were bit-exact and the worst max |diff|.
 // Covers: embedding (L00 x), RMSNorm (the attention norm feeds every projection; query / key norm; final norm = L24 x),
 // every projection kind and both qmv_wide (decode, 2 rows) and qmm_t_splitk (prefill, 24-32 rows).
@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "golden.h"
+#include "program.h"
 #include "lanes.h"
 
 struct FieldStats {
@@ -35,6 +36,7 @@ struct DenseTest {
     id<MTLCommandQueue> queue;
     std::map<std::string, FieldStats> stats;
     bool ok = true;
+    const mllm::Program program = mllm::program_of(model);
 
     void load(const std::string& key, id<MTLBuffer> destination) {
         const mllm::Tensor& tensor = trace.at(key);
@@ -42,7 +44,7 @@ struct DenseTest {
         memcpy(destination.contents, trace.data(tensor), tensor.nbytes);
     }
 
-    // apply_weights(layer)'s inputs from golden call `call_name`: tokens for layer 0, else the layer before's residual
+    // dense(layer)'s inputs from golden call `call_name`: tokens for layer 0, else the layer before's residual
     // and attention result (previous_layer: "LNN" of layer - 1)
     void load_inputs(const std::string& call_name, int layer, const std::string& previous_layer) {
         if (layer == 0) {
@@ -53,9 +55,9 @@ struct DenseTest {
         }
     }
 
-    void run_apply_weights(int layer) {
+    void run_weight_steps(int layer) {
         @autoreleasepool {
-            mllm::encode_and_wait(queue, workspace, [&] { ops.apply_weights(layer, workspace); });
+            mllm::encode_and_wait(queue, workspace, [&] { mllm::encode_weight_steps(ops, workspace, program, layer); });
         }
     }
 
@@ -85,7 +87,7 @@ struct DenseTest {
         if (!golden::matches(prefix + name, tensor, want, got.data(), 0.99999, INFINITY)) ok = false;
     }
 
-    // Every apply_weights call of the trace; returns how many ran
+    // Every dense call of the trace; returns how many ran
     int check_traced_calls(const nlohmann::json& calls) {
         const std::map<std::string, id<MTLBuffer>> fields = {{"x", workspace.residual}, {"q", workspace.query},
             {"k", workspace.key}, {"v", workspace.value}, {"gate", workspace.query_gate},
@@ -101,11 +103,11 @@ struct DenseTest {
             for (int i = 0; i <= layers; i++) {
                 char layer_name[8], previous_layer[8];
                 snprintf(layer_name, sizeof layer_name, "L%02d", i), snprintf(previous_layer, sizeof previous_layer, "L%02d", i - 1);
-                if (!trace.tensors.count(call_name + "/" + layer_name + "/dense/x")) continue;  // apply_weights(layers) in a prefill call
+                if (!trace.tensors.count(call_name + "/" + layer_name + "/dense/x")) continue;  // the last segment in a prefill call
                 if (i && !trace.tensors.count(call_name + "/" + previous_layer + "/attn/o")) continue;  // big models: a few layers (dump_golden)
                 runs++;
                 load_inputs(call_name, i, previous_layer);
-                run_apply_weights(i);
+                run_weight_steps(i);
                 for (const auto& [name, buffer] : fields) compare_field(call_name + "/" + layer_name + "/dense/", name, buffer, got);
             }
         }
@@ -166,7 +168,7 @@ struct DenseTest {
             for (auto& [name, separate, merged, offset, bytes] : fields)
                 memset((uint8_t*)merged.contents + offset, 0xFF, bytes), memset(separate.contents, 0xFF, bytes);
             ops.merge_projections = merge;
-            run_apply_weights(layer);
+            run_weight_steps(layer);
             for (size_t k = 0; k < fields.size(); k++) {
                 auto& [name, separate, merged, offset, bytes] = fields[k];
                 const uint8_t* output = merge ? (const uint8_t*)merged.contents + offset : (const uint8_t*)separate.contents;
@@ -206,6 +208,6 @@ int main() {
 
     const int checked = test.check_merged_single_row();
     assert(test.ok && (layers > 24 || checked == layers + 1) && checked);
-    printf("one row: merged == separate, %d apply_weights calls\n", checked);
+    printf("one row: merged == separate, %d dense calls\n", checked);
     printf("PASS\n");
 }
