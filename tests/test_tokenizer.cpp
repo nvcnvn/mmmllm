@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include "golden.h"
+#include "spec.h"
 #include "tokenizer.h"
 
 static std::vector<int> golden_ids(const mllm::Safetensors& tokens, const std::string& name) {
@@ -94,7 +95,46 @@ static void check_continue_chat(const mllm::Tokenizer& tokenizer) {
     assert(tokenizer.eos.count(reply.back()) && tokenizer.continue_chat(reply, "Bye") == want);
 }
 
+// Qwen4's tokenizer (no NFC) and chat template against transformers (py/dump_qwen4_chat.py): every string, every
+// golden chat at effort high / off / low, and continue_chat equal to encode_chat of the whole chat. Skipped without
+// the checkpoint or the reference.
+static void check_qwen4() {
+    mllm::ModelSpec model;
+    try {
+        model = mllm::spec::load("mlx-community/Qwen4-35B-A3B-4bit");
+    } catch (const std::runtime_error&) {
+        printf("qwen4: skipped (no checkpoint)\n");
+        return;
+    }
+    std::ifstream file(mllm::spec::cache_dir() + "/golden/qwen4-chat.json");
+    if (!file) {
+        printf("qwen4: skipped (no golden/qwen4-chat.json: py/dump_qwen4_chat.py)\n");
+        return;
+    }
+    const nlohmann::json want = nlohmann::json::parse(file);
+    const mllm::Tokenizer tokenizer(model.path);
+    bool ok = true;
+    for (const auto& string : want["strings"])
+        ok &= same("qwen4 string", tokenizer.encode(string[0].get<std::string>()), string[1].get<std::vector<int>>());
+    for (const auto& chat : want["chats"]) {
+        std::vector<mllm::Message> messages;
+        for (const auto& message : chat["messages"])
+            messages.push_back({message["role"].get<std::string>(), message["content"].get<std::string>()});
+        const std::string effort = chat["effort"].get<std::string>();
+        ok &= same("qwen4 chat at effort " + effort, tokenizer.encode_chat(messages, effort), chat["ids"].get<std::vector<int>>());
+    }
+    // a reply as generated (reasoning</think>content<|im_end|> after the prompt's "<think>"), then one more user turn
+    const std::vector<mllm::Message> first{{"user", "Hi there"}};
+    std::vector<int> history = tokenizer.encode_chat(first);
+    for (int token : tokenizer.encode("hmm</think>Hello!<|im_end|>")) history.push_back(token);
+    ok &= same("qwen4 continue_chat", tokenizer.continue_chat(history, "Bye?"),
+               tokenizer.encode_chat({{"user", "Hi there"}, {"assistant", "<think>hmm</think>Hello!"}, {"user", "Bye?"}}));
+    assert(ok);
+    printf("qwen4: %zu strings, %zu chats equal transformers'\n", want["strings"].size(), want["chats"].size());
+}
+
 int main() {
+    check_qwen4();
     mllm::ModelSpec model = mllm::spec::load(golden::MODEL);
     std::string directory = golden::dir(model);
     std::ifstream file(directory + "/spec.json");

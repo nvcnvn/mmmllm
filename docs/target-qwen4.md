@@ -283,7 +283,12 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - `test_qwen4 cache` does it at lane level on layers 0–3: B resumes from a copy of A's state units and A's first 10 pages, then both prefill the same 280 tokens.
   - State and new pages are equal byte for byte, and the history holds the last 2 tokens.
   - The engine-level `test_engine_cache` with the 35B waits for group 7 (full model).
-- [ ] **Chat template:** by default the template adds a system turn, "Reasoning effort is set to high." It's still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
+- [x] **Chat template:** by default the template adds a system turn, "Reasoning effort is set to high." It's still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
+
+  **Done:** `Tokenizer::encode_chat(messages, effort)` and `continue_chat(..., effort)`. The format is chosen when the checkpoint's `chat_template.jinja` has the effort turn. It renders the effort system turn, `<think>reasoning</think>` with no newlines, every past turn's reasoning kept, and `<think></think>` at effort `off`.
+  - Qwen4's tokenizer has no normalizer, so NFC is skipped for it.
+  - `py/dump_qwen4_chat.py` writes transformers' `apply_chat_template` ids. `test_tokenizer`: 16 strings plus 15 chats (the golden 5 × high / off / low) equal them, and `continue_chat` equals `encode_chat` of the whole chat.
+  - The CLI and server pass the default `high`. A per-request effort in the API waits until someone asks for it.
 - [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
 
 ## 6. ANE prefill

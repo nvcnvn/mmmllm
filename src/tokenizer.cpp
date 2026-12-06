@@ -39,7 +39,8 @@ Tokenizer::Tokenizer(const std::string& path) {
     const auto& model = config["model"];
     const auto& pre_tokenizer = config["pre_tokenizer"];
     // the one tokenizer this file implements; anything else would tokenize wrong without an error
-    if (model["type"] != "BPE" || config["normalizer"]["type"] != "NFC" || pre_tokenizer["type"] != "Sequence" ||
+    nfc = !config["normalizer"].is_null();
+    if (model["type"] != "BPE" || (nfc && config["normalizer"]["type"] != "NFC") || pre_tokenizer["type"] != "Sequence" ||
         pre_tokenizer["pretokenizers"][0]["pattern"]["Regex"] != HF_REGEX ||
         pre_tokenizer["pretokenizers"][1]["type"] != "ByteLevel")
         throw std::runtime_error(path + ": tokenizer.json is not Qwen3.5's byte-level BPE");
@@ -73,6 +74,9 @@ Tokenizer::Tokenizer(const std::string& path) {
     for (const auto& [token, id] : added_tokens)
         if (token == eos_text) eos.insert(id);
     if (eos.empty()) eos.insert(vocab.at(eos_text));
+    std::ifstream template_file(path + "/chat_template.jinja");
+    const std::string chat_template((std::istreambuf_iterator<char>(template_file)), std::istreambuf_iterator<char>());
+    effort_template = chat_template.find("'Reasoning effort is set to '") != std::string::npos;
 }
 
 // Merge the lowest-ranked adjacent pair (leftmost on a tie) until none is left. Symbols form a linked list; a min-heap
@@ -118,8 +122,10 @@ void Tokenizer::apply_merges(const std::string& word, std::vector<int>& out) con
 void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out) const {
     if (text.empty()) return;
     std::string normalized;
-    for (uint32_t character : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text)))
-        normalized += unicode_cpt_to_utf8(character);
+    if (!nfc) normalized = text;
+    else
+        for (uint32_t character : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text)))
+            normalized += unicode_cpt_to_utf8(character);
     // ponytail: llama.cpp's NFC data predates Unicode 10, so marks assigned since then (e.g. U+0C3C) reorder
     // differently from HF's normalizer. If parity matters there, override their combining classes.
     for (const auto& word : unicode_regex_split(normalized, {LLAMA_REGEX})) apply_merges(word, out);
@@ -184,8 +190,32 @@ static void split_off_reasoning(std::string& content, std::string& reasoning) {
 // qwen3_5's chat_template.jinja for text-only system/user/assistant messages, add_generation_prompt=True and
 // enable_thinking=True (mlx-lm passes it for any tokenizer with think tokens), so generation opens "<think>\n". No tools.
 // ponytail: hard-coded ChatML; a Jinja engine (llama.cpp common/jinja) comes with the second model family.
-std::vector<int> Tokenizer::encode_chat(const std::vector<Message>& messages) const {
+// Qwen4's chat_template.jinja for text-only messages, add_generation_prompt=True, preserve_thinking (its default), no
+// tools: the effort's system turn, then each message; an assistant's reasoning is its "<think>...</think>" part
+static std::string qwen4_turn(const Message& message, const std::string& effort) {
+    const std::string role = message.role == "developer" ? "system" : message.role;
+    if (role == "system" || role == "user") return "<|im_start|>" + role + "\n" + message.content + "<|im_end|>\n";
+    if (role == "tool") return "<|im_start|>tool\n" + message.content + "\n<|im_end|>\n";
+    if (role != "assistant") throw std::invalid_argument("Unexpected message role " + role + ".");
+    std::string content = message.content, reasoning;
+    split_off_reasoning(content, reasoning);
+    reasoning = trim(reasoning);
+    return "<|im_start|>assistant\n<think>" + (effort == "off" && reasoning.empty() ? "</think>" : reasoning + "</think>") +
+           trim(content) + "<|im_end|>\n";
+}
+static std::string qwen4_generation_prompt(const std::string& effort) {
+    return effort == "off" ? "<|im_start|>assistant\n<think></think>" : "<|im_start|>assistant\n<think>";
+}
+
+std::vector<int> Tokenizer::encode_chat(const std::vector<Message>& messages, const std::string& effort) const {
     if (messages.empty()) throw std::invalid_argument("No messages provided.");
+    if (effort_template) {
+        if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off")
+            throw std::invalid_argument("Unexpected reasoning effort " + effort + ". Supported efforts are xhigh, high, low and off.");
+        std::string text = "<|im_start|>system\nReasoning effort is set to " + effort + ".<|im_end|>\n";
+        for (const Message& message : messages) text += qwen4_turn(message, effort);
+        return encode(text + qwen4_generation_prompt(effort));
+    }
     size_t last_query = messages.size();
     for (size_t i = messages.size(); i-- > 0;) {
         std::string content = trim(messages[i].content);
@@ -222,10 +252,13 @@ std::vector<int> Tokenizer::encode_chat(const std::vector<Message>& messages) co
 
 // encode_chat's end of an assistant turn, then the user turn and the generation prompt. The template drops past turns'
 // reasoning, so re-templating a chat would never match what the prefix cache holds of the reply.
-std::vector<int> Tokenizer::continue_chat(std::vector<int> tokens, const std::string& message) const {
+std::vector<int> Tokenizer::continue_chat(std::vector<int> tokens, const std::string& message,
+                                         const std::string& effort) const {
     if (!tokens.empty() && eos.count(tokens.back())) tokens.pop_back();
     for (int token : encode("<|im_end|>\n")) tokens.push_back(token);
-    for (int token : encode_chat({{"user", message}})) tokens.push_back(token);
+    const std::vector<int> turn = effort_template ? encode(qwen4_turn({"user", message}, effort) + qwen4_generation_prompt(effort))
+                                                  : encode_chat({{"user", message}});
+    for (int token : turn) tokens.push_back(token);
     return tokens;
 }
 
