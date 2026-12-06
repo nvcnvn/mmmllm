@@ -17,10 +17,20 @@ enum class Op {
     attention_output,         // o_proj / out_proj, residual + it
     dense_mlp,                // feed_forward_norm, SwiGLU, residual + it
     final_norm,
+    embed_streams,            // token_ids -> the embedding in every hyper-connection stream of residual
+    attention_hyper_mix,      // residual's streams -> normalized (the attention's input) and its inject
+    mlp_hyper_mix,            // ... the MoE's input and its inject
+    output_projection,        // o_proj / out_proj alone -> projected
+    attention_inject,         // residual's streams += projected * the attention's inject
+    mlp_inject,               // ... the MoE's
+    route,                    // router logits (fp32), top-k experts and their weights
+    experts,                  // the routed experts' SwiGLU, weighted, plus the gated shared expert -> projected
+    mix_final_streams,        // the streams -> residual [rows, hidden], for the LM head
     // arena: reads and writes K/V pages or recurrent state. Always the GPU.
     full_attention,  // RoPE, K/V into pages, attention, * sigmoid(gate)
     sparse_attention,  // full_attention over the QSA indexer's top blocks (its keys into the pages too)
     gated_delta,     // short conv, gated delta rule, gated RMSNorm
+    ple,             // the n-gram layer: ngram_embedding (the CPU's) gated into every stream, short conv in the state
 };
 
 struct Step {

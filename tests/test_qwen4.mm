@@ -1,13 +1,16 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+
+#include "ngram.h"
+#include "program.h"
 #include <string>
 #include <vector>
 
@@ -311,6 +314,39 @@ struct Qwen4Test {
         check("raw indexer keys", keys, all(file, "c3/L3/state/idx_k"));
     }
 
+    // Qwen4's program through layers 0 .. last (last = 0 .. 3), n-gram rows from NGram: the streams after the last
+    // layer (h_out) after 600 tokens, then each of 3 decode steps (cos >= 0.999)
+    void stack() {
+        const mllm::Program program = mllm::program_of(model);
+        const mllm::NGram ngram(model, 0);
+        const mllm::Safetensors& file = scenario("A");
+        const size_t width = (size_t)model.hyper_streams * model.hidden;
+        for (int last = 0; last < 4; last++) {
+            clear_arena();
+            std::vector<int32_t> history(model.ngram_size - 1, model.eos);
+            int pos = 0;
+            for (int call = 0; call < 4; call++) {
+                const std::string at = "c" + std::to_string(call);
+                const mllm::Tensor& ids = file.at(at + "/ids");
+                const int n = (int)ids.shape[1];
+                set_table(pos, n);
+                memcpy(ws.token_ids.contents, file.data(ids), n * sizeof(int32_t));
+                std::vector<int32_t> rows((size_t)n * ngram.heads());
+                ngram.rows(history, (const int32_t*)file.data(ids), n, rows.data());
+                ngram.embed(rows.data(), n, (uint16_t*)ws.ngram_embedding.contents);
+                run([&] {
+                    for (const auto& segment : program.segments)
+                        for (const mllm::Step& step : segment)
+                            if (step.layer <= last && step.op != mllm::Op::mix_final_streams) mllm::encode(ops, ws, step);
+                });
+                check("layers 0-" + std::to_string(last) + ", call " + std::to_string(call) + " (" + std::to_string(n) +
+                          " tokens)",
+                      bf16_values(ws.residual, n * width), all(file, at + "/L" + std::to_string(last) + "/h_out"), 0.999);
+                pos += n;
+            }
+        }
+    }
+
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
     void ple() {
         const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
@@ -353,7 +389,7 @@ struct Qwen4Test {
             shape(rows);
             put("c0/L3/h_out", ws.residual, rows);
             run([&] { ops.mix_final_streams(ws); });
-            check("mixer, " + std::to_string(rows) + " rows", bf16_values(ws.normalized, (size_t)rows * hidden),
+            check("mixer, " + std::to_string(rows) + " rows", bf16_values(ws.residual, (size_t)rows * hidden),
                   want("mixer_out", rows));
         }
     }
@@ -378,7 +414,8 @@ int main(int argc, char** argv) {
                                                                     {"gdn", &Qwen4Test::gdn},
                                                                     {"attention", &Qwen4Test::attention},
                                                                     {"ple", &Qwen4Test::ple},
-                                                                    {"indexer", &Qwen4Test::indexer}};
+                                                                    {"indexer", &Qwen4Test::indexer},
+                                                                    {"stack", &Qwen4Test::stack}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

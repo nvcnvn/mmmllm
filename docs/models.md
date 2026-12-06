@@ -48,15 +48,15 @@ Qwen4 has these new step kinds:
 - `mixer_out`: the final stream mix.
 
 ```
-embed (tiled to 4 streams)
-per layer:  hyper_mix_in(attn), full/linear inputs               (weights)  ┐ ANE call B
+embed_streams                                                    (the embedding in all 4 streams)
+per layer:  layer 1 only: ple                                    (arena: n-gram rows from the CPU, conv in the state slot)
+            attention_hyper_mix, full/linear inputs              (weights)  ┐ ANE call B
             sparse_attention | gated_delta                       (arena)
-            attention_output, hyper_inject(attn)                 (weights)  ┐
-            hyper_mix_in(mlp), shared_expert                     (weights)  ┘ ANE call A
-            route, experts                                       (GPU: fp32 router, gathered experts)
-            hyper_inject(mlp)                                    (weights)  → next layer's call B
-            layer 1 only: ngram                                  (table on the CPU, conv in the state slot)
-mixer_out, final_norm
+            output_projection, attention_inject                  (weights)  ┐
+            mlp_hyper_mix                                        (weights)  ┘ ANE call A (+ shared expert)
+            route, experts                                       (GPU: fp32 router, gathered experts + shared)
+            mlp_inject                                           (weights)  → next layer's call B
+mix_final_streams                                                (no final norm: the mixer norms)
 ```
 
 This shows why the ANE lane groups runs of weight steps and doesn't take one block per segment. A Qwen4 segment has two

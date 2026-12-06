@@ -186,6 +186,7 @@ void GpuOps::load_kernels() {
     hyper_inject_kernel = pipeline(@"hyper_inject");
     route_kernel = pipeline(@"route");
     ple_gate_kernel = pipeline(@"ple_gate");
+    tile_streams_kernel = pipeline(@"tile_streams");
     indexer_inputs_kernel = pipeline(@"indexer_inputs");
     indexer_blocks_kernel = pipeline(@"indexer_blocks");
     indexer_select_kernel = pipeline(@"indexer_select");
@@ -568,6 +569,15 @@ int GpuOps::rows_of(const Workspace& ws) {
 
 void GpuOps::embed(Workspace& ws) { look_up_embeddings({ws.token_ids}, {ws.residual}, rows_of(ws)); }
 
+void GpuOps::embed_streams(Workspace& ws) {
+    const int rows = rows_of(ws);
+    look_up_embeddings({ws.token_ids}, {ws.normalized}, rows);
+    [encoder setComputePipelineState:tile_streams_kernel];
+    set_buffer(encoder, {ws.normalized}, 0), set_buffer(encoder, {ws.residual}, 1);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(spec.hidden, spec.hyper_streams, rows)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void GpuOps::full_attention_inputs(int i, Workspace& ws) {
     assert(!layers.at(i).is_linear);
     start_layer(layers[i], ws, rows_of(ws));
@@ -725,7 +735,8 @@ void GpuOps::experts(int i, Workspace& ws) {
     before_dispatch(), [encoder dispatchThreads:MTLSizeMake(hidden, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void GpuOps::mix_final_streams(Workspace& ws) { mix_streams(mixer, {ws.normalized}, {}, ws, rows_of(ws)); }
+// Into residual itself: the mix reads only hyper_normed / hyper_up once the streams are normed
+void GpuOps::mix_final_streams(Workspace& ws) { mix_streams(mixer, {ws.residual}, {}, ws, rows_of(ws)); }
 
 void GpuOps::full_attention(int i, Workspace& ws) {
     begin(ws);

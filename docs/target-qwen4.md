@@ -237,12 +237,19 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   `test_qwen4 ple` (A and B): outputs ≥ 0.999993, conv window ≥ 0.999997.
 
 ## 4. Layer and stack (GPU)
-- [ ] Qwen4's program in `program.mm` (docs/models.md has the sketch):
+- [x] Qwen4's program in `program.mm` (docs/models.md has the sketch):
   1. n-gram (layer 1 only);
   2. `attn_hyper_connection`, then linear or full attention, then inject;
   3. `mlp_hyper_connection`, then MoE, then inject.
 
   The embedding is tiled to 4 streams. After the last layer come the mixer and `lm_head`. **Check:** with only layers 0–3 loaded, run the 600-token and 3000-token prompts. Each layer's streams reach cos ≥ 0.999 against the fp32 dump.
+
+  **Done:** `qwen4()` in `src/program.mm`.
+  - New step kinds: `embed_streams`, `attention_hyper_mix` / `mlp_hyper_mix`, `output_projection`, `attention_inject` / `mlp_inject`, `route`, `experts`, `mix_final_streams`; `ple` and `sparse_attention` are arena kinds.
+  - `mix_final_streams` writes `ws.residual`, where the LM head reads.
+  - `test_qwen4 stack` runs the program through layers 0..k (k = 0..3), with the n-gram rows from `NGram`, over 600 tokens then 3 decode steps: every layer's streams are at cos ≥ 0.99991.
+  - The 3000-token run stays at layer level (`indexer`): C only dumps layer 3.
+  - Not yet: the ANE lane's weight/arena split for Qwen4. Segment i holds `ple` before the attention block, and the MoE (`route`, `experts`) splits the weight run. That's group 6.
 
 ## 5. Lanes, engine, caches, chat (GPU)
 - [ ] **N-gram CPU handoff in decode:**

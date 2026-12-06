@@ -55,6 +55,12 @@
   mixed[size_t(i.y) * n.x + i.x] = bfloat16_t(sum / streams);
 }
 
+// mx.tile(h, (1, 1, S)): hyper[r, s * D + d] = x[r, d]. Grid: (D, S, rows).
+[[kernel]] void tile_streams(const device bfloat16_t* x [[buffer(0)]], device bfloat16_t* hyper [[buffer(1)]],
+                             uint3 i [[thread_position_in_grid]], uint3 n [[threads_per_grid]]) {
+  hyper[(size_t(i.z) * n.y + i.y) * n.x + i.x] = x[size_t(i.z) * n.x + i.x];
+}
+
 // _inject: hyper[r, s * D + d] += x[r, d] * inject[r, s], in place. Grid: (D, S, rows).
 [[kernel]] void hyper_inject(device bfloat16_t* hyper [[buffer(0)]], const device bfloat16_t* x [[buffer(1)]],
                              const device float* inject [[buffer(2)]], uint3 i [[thread_position_in_grid]],

@@ -46,6 +46,7 @@ public:
     // row-major [requests, tokens, heads, head_dim] (gpu.py's [requests, heads, tokens, head_dim] transpose is only for
     // MLX's attention kernel).
     void embed(Workspace& ws);                             // token_ids -> residual
+    void embed_streams(Workspace& ws);                     // token_ids -> every hyper-connection stream of residual
     void full_attention_inputs(int i, Workspace& ws);    // residual -> normalized -> query, query_gate, key, value
     void linear_attention_inputs(int i, Workspace& ws);  // residual -> normalized -> query_key_value, output_gate,
                                                          // update_rate_input, decay_input
@@ -243,7 +244,7 @@ private:
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
     id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_kernel,
-        expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel,
+        expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel, tile_streams_kernel,
         indexer_inputs_kernel, indexer_blocks_kernel, indexer_select_kernel, sparse_attention_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
     id<MTLComputePipelineState> rotate_positions_kernel, write_keys_values_kernel, attention_short_context,
