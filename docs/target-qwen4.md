@@ -277,7 +277,12 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Speculative decoding and ANE prefill refuse n-gram models.
   - `test_qwen4 lanes`: the spec cut to layers 0–3, a real prefill lane plus a decode lane with 5 fed steps, 2 in flight. All 6 steps' embeddings equal the CPU's for the chosen tokens, byte for byte.
   - **Not yet:** the wait per step in µs, cold and warm. It needs full-model decode, so it moves to group 7's speed item.
-- [ ] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
+- [x] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
+
+  **Done:** no engine change was needed. The n-gram history and the PLE window live in the state units, which a snapshot copies (`Engine::start_state`); the indexer keys live in the pages.
+  - `test_qwen4 cache` does it at lane level on layers 0–3: B resumes from a copy of A's state units and A's first 10 pages, then both prefill the same 280 tokens.
+  - State and new pages are equal byte for byte, and the history holds the last 2 tokens.
+  - The engine-level `test_engine_cache` with the 35B waits for group 7 (full model).
 - [ ] **Chat template:** by default the template adds a system turn, "Reasoning effort is set to high." It's still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
 - [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
 

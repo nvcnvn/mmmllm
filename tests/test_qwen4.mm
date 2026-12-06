@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, lanes, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, lanes, cache, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -415,6 +415,49 @@ struct Qwen4Test {
         ok &= matched == steps;
     }
 
+    // The prefix cache's resume on layers 0-3, at lane level as the engine does it (Engine::start_state): request A
+    // prefills 320 tokens; B starts from a copy of A's state units (the snapshot) and A's first 10 pages (cached);
+    // both then prefill the same next 280 tokens. A's and B's state (n-gram history and PLE window included) and new
+    // pages (K/V and indexer keys) are equal byte for byte: nothing a request needs lives outside them.
+    void cache() {
+        mllm::ModelSpec cut = model;
+        cut.kinds.resize(4);
+        const uint32_t state_units = mllm::Memory::state_units_of(cut);
+        mllm::Memory lane_memory(cut, device, (2 * state_units + 40) * mllm::Memory::unit_of(cut));
+        mllm::GpuOps lane_ops(lane_memory, weights);
+        mllm::PrefillLane prefill(lane_ops, lane_memory, 600, 4096);
+        lane_memory.freeze();
+        std::vector<uint32_t> state_a, state_b, pages_a, pages_b;
+        for (uint32_t u = 0; u < state_units; u++) state_a.push_back(u), state_b.push_back(state_units + u);
+        for (uint32_t p = 0; p < 19; p++) pages_a.push_back(2 * state_units + p);
+        pages_b.assign(pages_a.begin(), pages_a.begin() + 10);
+        for (uint32_t p = 10; p < 19; p++) pages_b.push_back(2 * state_units + 9 + p);
+        const mllm::Tensor& ids = reference.at("c0/ids");
+        const int32_t* tokens = (const int32_t*)reference.data(ids);
+        auto run_chunk = [&](int start, int end, const std::vector<uint32_t>& pages, const std::vector<uint32_t>& state) {
+            prefill.submit({0, std::vector<int>(tokens + start, tokens + end), start, pages, state, tokens[end]});
+            while (prefill.busy()) prefill.wait_oldest(), prefill.poll();
+        };
+        const size_t unit = lane_memory.arena.unit_bytes;
+        uint8_t* arena_bytes = (uint8_t*)lane_memory.arena_buffer.contents;
+        run_chunk(0, 320, pages_a, state_a);
+        for (uint32_t u = 0; u < state_units; u++)  // the snapshot, then the resume (Engine::copy_units)
+            memcpy(arena_bytes + state_b[u] * unit, arena_bytes + state_a[u] * unit, unit);
+        run_chunk(320, 600, pages_a, state_a);
+        run_chunk(320, 600, pages_b, state_b);
+        bool state_equal = true, pages_equal = true;
+        for (uint32_t u = 0; u < state_units; u++)
+            state_equal &= !memcmp(arena_bytes + state_a[u] * unit, arena_bytes + state_b[u] * unit, unit);
+        for (int p = 10; p < 19; p++)
+            pages_equal &= !memcmp(arena_bytes + pages_a[p] * unit, arena_bytes + pages_b[p] * unit, unit);
+        const int32_t* history = (const int32_t*)(arena_bytes + lane_memory.ple_state_offset(1) + lane_memory.ple_conv_bytes);
+        const bool history_right = (history[0] ^ model.eos) == tokens[598] && (history[1] ^ model.eos) == tokens[599];
+        printf("  resumed vs continued: state %s, new pages %s, n-gram history %s%s\n", state_equal ? "equal" : "DIFFER",
+               pages_equal ? "equal" : "DIFFER", history_right ? "= the last 2 tokens" : "WRONG",
+               state_equal && pages_equal && history_right ? "" : "  FAIL");
+        ok &= state_equal && pages_equal && history_right;
+    }
+
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
     void ple() {
         const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
@@ -484,7 +527,8 @@ int main(int argc, char** argv) {
                                                                     {"ple", &Qwen4Test::ple},
                                                                     {"indexer", &Qwen4Test::indexer},
                                                                     {"stack", &Qwen4Test::stack},
-                                                                    {"lanes", &Qwen4Test::lanes}};
+                                                                    {"lanes", &Qwen4Test::lanes},
+                                                                    {"cache", &Qwen4Test::cache}};
     if (argc == 1 || std::string(argv[1]) == "workspace") printf("workspace\n"), test.workspace();
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
