@@ -141,7 +141,14 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - `GpuOps` now loads weights by which tensors exist (with or without the `language_model.` prefix, norms or hyper-connections, dense MLP or not), not by family.
   - Workspace: `residual` is `hyper_streams × hidden` wide.
   - `tests/test_qwen4.mm hyper`: every check is at cos ≥ 0.99989, mixed ≥ 0.999993, at 1, 8 and 600 rows.
-- [ ] **Router:** fp32 logits from the bf16 gate, top-8, then a softmax over the picked 8. **Check:** the picked set equals the reference except where a swapped pair's logits are within 1e-3 (count and print those). The weights are within 1e-3.
+- [x] **Router:** fp32 logits from the bf16 gate, top-8, then a softmax over the picked 8. **Check:** the picked set equals the reference except where a swapped pair's logits are within 1e-3 (count and print those). The weights are within 1e-3.
+
+  **Done:**
+  - `GpuOps::route(i)`, the `route` kernel in `src/kernels/moe.metal`: one threadgroup per row, fp32 logits, top-8 by a scan, softmax.
+  - `test_qwen4 router`, layers 0 and 3 at 1, 8 and 600 rows:
+    - logits are at cos 1.0000000;
+    - 7 of 9,600 picks differ from the reference, all near-ties (≤ 1e-3 of logit);
+    - weights are at cos ≥ 0.9999999, max |diff| 2.5e-4.
 - [ ] **Experts:**
   - decode: gather-qmv over the 8 picked experts per row, for 1–16 rows;
   - prefill: group the rows by expert and run gather-qmm;

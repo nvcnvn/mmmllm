@@ -59,6 +59,9 @@ public:
     void hyper_mix(int i, bool mlp, Workspace& ws);
     void hyper_inject(bool mlp, Workspace& ws);
     void mix_final_streams(Workspace& ws);
+    // Mixture of experts. route: normalized -> router_logits (fp32), expert_ids / expert_weights [rows, top-k]: the
+    // top experts by logit, descending, and the softmax over their logits.
+    void route(int i, Workspace& ws);
 
     // Arena steps (gpu.py attn): ws.query / key / value / query_gate of ws.request_count rows x ws.tokens_per_request
     // tokens -> ws.attention_result [requests, tokens, heads * head_dim]. ws.step_table: this step's StepTables copy
@@ -141,6 +144,7 @@ private:
     struct Layer {
         bool is_linear;
         HyperConnection attention_hyper, mlp_hyper;  // Qwen4 (no attention_norm / feed_forward_norm)
+        Buf router;                                  // mixture of experts: mlp.gate, bf16 [experts, hidden]
         int full_index = -1;  // index among full layers (its keys / values in a unit)
         Buf attention_norm, feed_forward_norm;
         // attention_output: o_proj (full) or out_proj (linear)
@@ -214,7 +218,7 @@ private:
     id<MTLComputePipelineState> multiply_decode_rows[2][2];
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
-    id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel;
+    id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
     id<MTLComputePipelineState> rotate_positions_kernel, write_keys_values_kernel, attention_short_context,
         attention_long_context_blocks[2], attention_long_context_combine, sigmoid_gate_kernel;

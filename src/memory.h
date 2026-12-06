@@ -109,6 +109,8 @@ struct Workspace {
     // Hyper-connections (Qwen4): hyper_normed / hyper_up [rows, streams * hidden], hyper_down [rows, lowrank + streams],
     // hyper_low [rows, lowrank]; attention_inject / mlp_inject [rows, streams] float, each kept until its block's output.
     id<MTLBuffer> hyper_normed, hyper_up, hyper_down, hyper_low, attention_inject, mlp_inject;
+    // Mixture of experts: router_logits [rows, experts] float, expert_ids [rows, top-k] int32, expert_weights float
+    id<MTLBuffer> router_logits, expert_ids, expert_weights;
 };
 
 // Per-step uint32 unit lists the GPU reads, 2 copies by step parity (memory-design "Step tables").

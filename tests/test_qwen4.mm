@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -98,6 +98,48 @@ struct Qwen4Test {
         }
     }
 
+    // fp32 logits, the picked set (a swap with the reference's is fine only within 1e-3 of logit), their weights
+    void router() {
+        const int k = model.experts_per_token, experts = model.experts;
+        for (int layer : {0, 3})
+            for (int rows : {1, 8, 600}) {
+                const std::string at = "c0/L" + std::to_string(layer) + "/", suffix = ", layer " + std::to_string(layer) +
+                                                                                       ", " + std::to_string(rows) + " rows";
+                shape(rows);
+                put(at + "mlp_hc/mixed", ws.normalized, rows);
+                run([&] { ops.route(layer, ws); });
+                const std::vector<float> logits = float_values(ws.router_logits, (size_t)rows * experts),
+                                         want_logits = want(at + "router_logits", rows);
+                check("logits" + suffix, logits, want_logits);
+                const mllm::Tensor& ids_tensor = reference.at(at + "topk_ids");
+                const int32_t* want_ids = (const int32_t*)reference.data(ids_tensor);
+                const std::vector<float> want_weights = want(at + "topk_weights", rows);
+                const int32_t* ids = (const int32_t*)ws.expert_ids.contents;
+                const float* weights = (const float*)ws.expert_weights.contents;
+                int swaps = 0, bad_swaps = 0;
+                std::vector<float> got_sorted, want_sorted;  // weights in the reference's (ascending id) order
+                for (int r = 0; r < rows; r++) {
+                    std::map<int, float> got;
+                    for (int j = 0; j < k; j++) got[ids[r * k + j]] = weights[r * k + j];
+                    float kth = INFINITY;  // the reference's smallest picked logit
+                    for (int j = 0; j < k; j++) kth = std::fmin(kth, want_logits[(size_t)r * experts + want_ids[r * k + j]]);
+                    for (int j = 0; j < k; j++) {
+                        const int id = want_ids[r * k + j];
+                        if (got.count(id)) {
+                            got_sorted.push_back(got[id]), want_sorted.push_back(want_weights[r * k + j]);
+                            continue;
+                        }
+                        swaps++;
+                        bad_swaps += want_logits[(size_t)r * experts + id] - kth > 1e-3f;
+                    }
+                }
+                printf("  %-34s %d swapped of %d picks, %d not near-ties%s\n", ("experts" + suffix).c_str(), swaps,
+                       rows * k, bad_swaps, bad_swaps ? "  FAIL" : "");
+                ok &= bad_swaps == 0;
+                check("weights" + suffix, got_sorted, want_sorted);
+            }
+    }
+
     // GatedResidual of both connections (layers 0, 3) and the mixer; _inject after attention
     void hyper() {
         const int streams = model.hyper_streams, hidden = model.hidden;
@@ -148,7 +190,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     Qwen4Test test(model, MTLCreateSystemDefaultDevice(), dumps);
-    const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}};
+    const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}, {"router", &Qwen4Test::router}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

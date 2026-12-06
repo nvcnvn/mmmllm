@@ -181,6 +181,7 @@ void GpuOps::load_kernels() {
     hyper_gates_kernel = pipeline(@"hyper_gates");
     hyper_mix_kernel = pipeline(@"hyper_mix");
     hyper_inject_kernel = pipeline(@"hyper_inject");
+    route_kernel = pipeline(@"route");
 
     // full attention: kernel names fix head_dim 256 (bf16)
     if (!spec.full_layers().empty() && spec.head_dim != 256)
@@ -238,6 +239,13 @@ GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& pref
         layer.feed_forward_up = weights_at("mlp.up_proj");
         layer.feed_forward_down = weights_at("mlp.down_proj");
     }
+    if (has("mlp.gate.weight")) {  // mixture of experts: the router stays bf16 (unquantized)
+        const auto router = weights[prefix + "mlp.gate.weight"];
+        if (router.t.dtype != "BF16" || router.t.shape != std::vector<int64_t>{spec.experts, spec.hidden} ||
+            spec.experts > 256 || spec.experts_per_token > 16 || spec.hidden > 4096)
+            throw std::runtime_error(prefix + "mlp.gate: route kernel takes bf16 [<= 256, <= 4096], top <= 16");
+        layer.router = tensor_at("mlp.gate.weight");
+    }
     if (!layer.is_linear) {
         layer.attention_output = weights_at("self_attn.o_proj");
         layer.query_projection = weights_at("self_attn.q_proj");
@@ -293,6 +301,11 @@ Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
         ws.hyper_low = mem.buffer(row_bytes * spec.hyper_lowrank);
         ws.attention_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
         ws.mlp_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
+    }
+    if (spec.experts) {
+        ws.router_logits = mem.buffer((size_t)ws.max_rows * spec.experts * sizeof(float));
+        ws.expert_ids = mem.buffer((size_t)ws.max_rows * spec.experts_per_token * sizeof(int32_t));
+        ws.expert_weights = mem.buffer((size_t)ws.max_rows * spec.experts_per_token * sizeof(float));
     }
     size_t merged_query_key_value_size = 0, merged_linear_size = 0;
     for (const Layer& layer : layers) {
@@ -535,6 +548,16 @@ void GpuOps::hyper_inject(bool mlp, Workspace& ws) {
     set_buffer(encoder, {mlp ? ws.mlp_inject : ws.attention_inject}, 2);
     before_dispatch(), [encoder dispatchThreads:MTLSizeMake(spec.hidden, spec.hyper_streams, rows)
                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void GpuOps::route(int i, Workspace& ws) {
+    const int rows = rows_of(ws);
+    [encoder setComputePipelineState:route_kernel];
+    set_buffer(encoder, {ws.normalized}, 0), set_buffer(encoder, layers.at(i).router, 1);
+    set_buffer(encoder, {ws.router_logits}, 2), set_buffer(encoder, {ws.expert_ids}, 3);
+    set_buffer(encoder, {ws.expert_weights}, 4), set_value(encoder, spec.hidden, 5), set_value(encoder, spec.experts, 6);
+    set_value(encoder, spec.experts_per_token, 7);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void GpuOps::mix_final_streams(Workspace& ws) { mix_streams(mixer, {ws.normalized}, {}, ws, rows_of(ws)); }
