@@ -371,7 +371,7 @@ Workspace Memory::workspace(int chunk, int max_batch) {
     size_t linear_value_size = (size_t)s.linear_value_heads * s.linear_value_dim;
     return {
         .token_ids = buffer((std::max(chunk, max_batch) + 1) * sizeof(int32_t)),  // + the token after a prefill chunk (MTP)
-        .residual = buffer(column_bytes * s.hidden),
+        .residual = buffer(column_bytes * s.hidden * s.hyper_streams),  // Qwen4: the hyper-connection streams
         .attention_result = buffer(column_bytes * std::max(query_size, linear_value_size)),
         .query = buffer(column_bytes * query_size),
         .key = buffer(column_bytes * key_value_size),

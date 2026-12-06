@@ -125,7 +125,7 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
 ## 3. GPU kernels and `GpuOps`, one module at a time
 Each module becomes a `GpuOps` op for one step kind (`program.h` `Op`), so `GpuOps` doesn't branch on the model. The model's layer order lives in `program.mm` (item 4.1, docs/models.md).
 Each check runs the module alone on the dumped input (item 0.3) with the real layer weights. It compares against the fp32 output and needs cos ≥ 0.9999. Where the module is a matmul, it prints the time next to `tools/roofline.py`'s bound. The checks live in `tests/test_qwen4.mm`, one `run_<module>()` per item, each runnable alone through `argv[1]`.
-- [ ] **Hyper-connections** (`GatedResidual` + `_inject`, and the final mixer):
+- [x] **Hyper-connections** (`GatedResidual` + `_inject`, and the final mixer):
   - an RMSNorm per 2048-wide group of the streams;
   - one matmul down to 256 + 4;
   - `silu(x / 4)`, the up-projection, then `sigmoid`;
@@ -133,6 +133,14 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - `inject = 2·sigmoid(down[256:] / 4)`.
 
   **Check:** both connections of layers 0 and 3, and the mixer, at 1, 8 and 600 rows.
+
+  **Done:**
+  - Ops: `GpuOps::hyper_mix(i, mlp)`, `hyper_inject(mlp)` and `mix_final_streams`.
+  - Kernels in `src/kernels/hyper.metal`: the norm, the gates, the mix and the inject. Each computes in float and rounds once.
+  - Shapes the 4-bit matmul didn't take before: down projects to 260 outputs (N % 8 ≠ 0) and up has an input width of 256 (K % 512 ≠ 0). Both go to `qmv_wide`, even for one row.
+  - `GpuOps` now loads weights by which tensors exist (with or without the `language_model.` prefix, norms or hyper-connections, dense MLP or not), not by family.
+  - Workspace: `residual` is `hyper_streams × hidden` wide.
+  - `tests/test_qwen4.mm hyper`: every check is at cos ≥ 0.99989, mixed ≥ 0.999993, at 1, 8 and 600 rows.
 - [ ] **Router:** fp32 logits from the bf16 gate, top-8, then a softmax over the picked 8. **Check:** the picked set equals the reference except where a swapped pair's logits are within 1e-3 (count and print those). The weights are within 1e-3.
 - [ ] **Experts:**
   - decode: gather-qmv over the 8 picked experts per row, for 1–16 rows;

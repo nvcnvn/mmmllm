@@ -71,10 +71,6 @@ static QuantizedWeights quantized_weights(const Weights& weights, const std::str
                             tensor(weights, prefix + ".biases"), (int)packed.t.shape[0], (int)packed.t.shape[1] * 8};
     if (packed.t.dtype != "U32" || scales.t.dtype != "BF16" || scales.t.shape[1] * 64 != result.in_size)
         throw std::runtime_error(prefix + ": not 4-bit affine, group 64, bf16");
-    // multiply_weights() ports only qmv_fast for one row: no qmv_quad (in_size 64 / 128), qmv (in_size % 512) or
-    // partial rows (out_size % 8)
-    if (result.in_size % 512 || result.out_size % 8)
-        throw std::runtime_error(prefix + ": K % 512 or N % 8 not 0 (kernel not ported)");
     return result;
 }
 
@@ -98,7 +94,6 @@ static QuantizedWeights merged_weights(std::initializer_list<QuantizedWeights*> 
 }
 
 GpuOps::GpuOps(Memory& mem, const Weights& weights) : spec(mem.spec), mem(mem), device(mem.device) {
-    if (spec.family != "qwen3_5") throw std::runtime_error("GpuOps: " + spec.family + " isn't supported yet (docs/target-qwen4.md)");
     // MLX picks kernels and tile sizes by GPU generation and size (gpu_rules.h); $MLX_METAL_GPU_ARCH overrides the
     // name as in MLX, so both engines can be run with another chip's rules on this one.
     const char* arch_override = getenv("MLX_METAL_GPU_ARCH");
@@ -116,11 +111,14 @@ GpuOps::GpuOps(Memory& mem, const Weights& weights) : spec(mem.spec), mem(mem), 
     if (!library) throw error(std::string("cannot load ") + METALLIB, err);
     load_kernels();
 
-    const std::string model = "language_model.model.";
+    // What the files hold, not which model: Qwen3.5's tensors are under language_model., Qwen4's at the top level
+    const std::string top = weights.st.tensors.count("language_model.model.embed_tokens.weight") ? "language_model." : "",
+                      model = top + "model.";
     embed_tokens = quantized_weights(weights, model + "embed_tokens");
-    lm = weights.st.tensors.count("language_model.lm_head.weight") ? quantized_weights(weights, "language_model.lm_head")
-                                                                   : embed_tokens;
-    final_norm_weight = tensor(weights, model + "norm.weight");
+    lm = weights.st.tensors.count(top + "lm_head.weight") ? quantized_weights(weights, top + "lm_head") : embed_tokens;
+    if (weights.st.tensors.count(model + "norm.weight")) final_norm_weight = tensor(weights, model + "norm.weight");
+    if (weights.st.tensors.count(model + "hyper_connection_mixer.hc_norm.weight"))
+        mixer = hyper_connection(weights, model + "hyper_connection_mixer.");
     for (int i = 0, full_layers_so_far = 0; i < spec.n_layers(); i++) {
         const bool linear = spec.kinds[i] == "linear";
         layers.push_back(load_layer(weights, model + "layers." + std::to_string(i) + ".", linear));
@@ -142,7 +140,8 @@ GpuOps::GpuOps(Memory& mem, const Weights& weights) : spec(mem.spec), mem(mem), 
         else
             layer.merged_query_key_value =
                 merged_weights({&layer.query_projection, &layer.key_projection, &layer.value_projection});
-        layer.merged_gate_up = merged_weights({&layer.feed_forward_gate, &layer.feed_forward_up});
+        if (layer.feed_forward_gate.out_size)
+            layer.merged_gate_up = merged_weights({&layer.feed_forward_gate, &layer.feed_forward_up});
     };
     for (Layer& layer : layers) merge(layer);
     if (spec.mtp) merge(mtp_layer);
@@ -178,6 +177,10 @@ void GpuOps::load_kernels() {
     activate_gate_precise_kernel = pipeline(@"precise_swiglu");
     split_query_gate_kernel = pipeline(@"split_q_gate");
     concat_rows_kernel = pipeline(@"concat_rows");
+    hyper_norm_kernel = pipeline(@"hyper_norm");
+    hyper_gates_kernel = pipeline(@"hyper_gates");
+    hyper_mix_kernel = pipeline(@"hyper_mix");
+    hyper_inject_kernel = pipeline(@"hyper_inject");
 
     // full attention: kernel names fix head_dim 256 (bf16)
     if (!spec.full_layers().empty() && spec.head_dim != 256)
@@ -220,13 +223,21 @@ void GpuOps::load_kernels() {
 GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& prefix, bool is_linear) {
     auto tensor_at = [&](const std::string& name) { return tensor(weights, prefix + name); };
     auto weights_at = [&](const std::string& name) { return quantized_weights(weights, prefix + name); };
+    auto has = [&](const std::string& name) { return weights.st.tensors.count(prefix + name) > 0; };
     Layer layer{};
     layer.is_linear = is_linear;
-    layer.attention_norm = tensor_at("input_layernorm.weight");
-    layer.feed_forward_norm = tensor_at("post_attention_layernorm.weight");
-    layer.feed_forward_gate = weights_at("mlp.gate_proj");
-    layer.feed_forward_up = weights_at("mlp.up_proj");
-    layer.feed_forward_down = weights_at("mlp.down_proj");
+    if (has("input_layernorm.weight")) {  // a plain residual (Qwen3.5), else hyper-connections (Qwen4)
+        layer.attention_norm = tensor_at("input_layernorm.weight");
+        layer.feed_forward_norm = tensor_at("post_attention_layernorm.weight");
+    } else {
+        layer.attention_hyper = hyper_connection(weights, prefix + "attn_hyper_connection.");
+        layer.mlp_hyper = hyper_connection(weights, prefix + "mlp_hyper_connection.");
+    }
+    if (has("mlp.gate_proj.weight")) {  // a dense feed-forward
+        layer.feed_forward_gate = weights_at("mlp.gate_proj");
+        layer.feed_forward_up = weights_at("mlp.up_proj");
+        layer.feed_forward_down = weights_at("mlp.down_proj");
+    }
     if (!layer.is_linear) {
         layer.attention_output = weights_at("self_attn.o_proj");
         layer.query_projection = weights_at("self_attn.q_proj");
@@ -253,6 +264,15 @@ GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& pref
     return layer;
 }
 
+GpuOps::HyperConnection GpuOps::hyper_connection(const Weights& weights, const std::string& prefix) {
+    HyperConnection hyper{tensor(weights, prefix + "hc_norm.weight"), quantized_weights(weights, prefix + "input_mix_weight_down"),
+                          quantized_weights(weights, prefix + "input_mix_weight_up")};
+    if (hyper.up.in_size != spec.hyper_lowrank || hyper.up.out_size != spec.hyper_streams * spec.hidden ||
+        (hyper.down.out_size != spec.hyper_lowrank && hyper.down.out_size != spec.hyper_lowrank + spec.hyper_streams))
+        throw std::runtime_error(prefix + ": shapes don't match hc_count / hc_lowrank");
+    return hyper;
+}
+
 Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
     Workspace ws = mem.workspace(chunk, max_batch);
     ws.max_rows = std::max(chunk, max_batch), ws.max_context = max_ctx;
@@ -263,8 +283,17 @@ Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
     // merge_projections: the one-row merged outputs land in ws.gate_values, ws.query_and_gate and ws.query_key_value
     // (max_rows may be 1); apply_mtp's fc input [rows, 2 * hidden] too
     ws.gate_values = mem.buffer(std::max({row_bytes * layers[0].feed_forward_gate.out_size, layers[0].merged_gate_up.out_size * ELEM,
-                                          spec.mtp ? row_bytes * 2 * spec.hidden : 0}));
-    ws.up_values = mem.buffer(row_bytes * layers[0].feed_forward_gate.out_size);
+                                          spec.mtp ? row_bytes * 2 * spec.hidden : 0, (size_t)ELEM}));
+    ws.up_values = mem.buffer(std::max<size_t>(row_bytes * layers[0].feed_forward_gate.out_size, ELEM));
+    if (spec.hyper_streams > 1) {
+        const size_t streams_bytes = row_bytes * spec.hyper_streams * spec.hidden;
+        ws.hyper_normed = mem.buffer(streams_bytes);
+        ws.hyper_up = mem.buffer(streams_bytes);
+        ws.hyper_down = mem.buffer(row_bytes * (spec.hyper_lowrank + spec.hyper_streams));
+        ws.hyper_low = mem.buffer(row_bytes * spec.hyper_lowrank);
+        ws.attention_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
+        ws.mlp_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
+    }
     size_t merged_query_key_value_size = 0, merged_linear_size = 0;
     for (const Layer& layer : layers) {
         merged_query_key_value_size = std::max<size_t>(merged_query_key_value_size, layer.merged_query_key_value.out_size);
@@ -354,8 +383,13 @@ void GpuOps::multiply_weights(const QuantizedWeights& weights, Buf input, Buf ou
     if (is_decode && rows >= 7 && rows <= 16 && out_size >= 1024 && out_size % 32 == 0)
         return multiply_decode_batch(weights, input, output, rows);
     if (rows >= qmv_batch_limit(gpu, in_size, out_size)) return multiply_many_rows(weights, input, output, rows);
-    if (rows >= 2 && wide_vector_kernels(gpu)) {  // qmv_wide: rows_per_group rows of input per threadgroup, 8 output rows per threadgroup
-        const int passes = (rows + 4) / 5, rows_per_group = (rows + passes - 1) / passes;
+    // qmv_fast's shapes; others (Qwen4's hyper-connections: out 260, in 256) take qmv_wide even for one row, which
+    // MLX doesn't (it runs qmv): checked by tolerance
+    const bool fast_shape = in_size % 512 == 0 && out_size % 8 == 0;
+    if (!fast_shape && !wide_vector_kernels(gpu))
+        throw std::runtime_error("multiply_weights: K % 512 or N % 8 not 0 needs qmv_wide (M3 / M4 and later)");
+    if ((rows >= 2 || !fast_shape) && wide_vector_kernels(gpu)) {  // qmv_wide: rows_per_group rows of input per threadgroup, 8 output rows per threadgroup
+        const int passes = (rows + 4) / 5, rows_per_group = std::max(2, (rows + passes - 1) / passes);
         assert(rows_per_group >= 2 && rows_per_group <= 5);
         bind_weights(multiply_few_rows[rows_per_group], weights, input);
         set_buffer(encoder, output, 4), set_value(encoder, in_size, 5), set_value(encoder, out_size, 6);
@@ -467,6 +501,43 @@ void GpuOps::final_norm(Workspace& ws) {
     const int rows = rows_of(ws);
     normalize(final_norm_weight, {ws.residual}, {ws.residual}, rows, spec.hidden);
 }
+
+// GatedResidual: ws.residual's streams -> normalized (the block's input, [rows, hidden]) and the block's inject
+void GpuOps::mix_streams(const HyperConnection& hyper, Buf mixed, Buf inject, Workspace& ws, int rows) {
+    const int streams = spec.hyper_streams, width = spec.hidden, lowrank = spec.hyper_lowrank;
+    [encoder setComputePipelineState:hyper_norm_kernel];
+    set_buffer(encoder, {ws.residual}, 0), set_buffer(encoder, hyper.norm, 1), set_buffer(encoder, {ws.hyper_normed}, 2);
+    set_value(encoder, width, 3), set_value(encoder, 1e-6f, 4);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(streams, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    multiply_weights(hyper.down, {ws.hyper_normed}, {ws.hyper_down}, rows);
+    [encoder setComputePipelineState:hyper_gates_kernel];
+    set_buffer(encoder, {ws.hyper_down}, 0), set_buffer(encoder, {ws.hyper_low}, 1), set_buffer(encoder, inject, 2);
+    set_value(encoder, lowrank, 3), set_value(encoder, streams, 4);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(hyper.down.out_size, rows, 1)
+                           threadsPerThreadgroup:MTLSizeMake(std::min(hyper.down.out_size, 256), 1, 1)];
+    multiply_weights(hyper.up, {ws.hyper_low}, {ws.hyper_up}, rows);
+    [encoder setComputePipelineState:hyper_mix_kernel];
+    set_buffer(encoder, {ws.hyper_up}, 0), set_buffer(encoder, {ws.hyper_normed}, 1), set_buffer(encoder, mixed, 2);
+    set_value(encoder, streams, 3);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(width, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void GpuOps::hyper_mix(int i, bool mlp, Workspace& ws) {
+    const Layer& layer = layers.at(i);
+    mix_streams(mlp ? layer.mlp_hyper : layer.attention_hyper, {ws.normalized},
+                {mlp ? ws.mlp_inject : ws.attention_inject}, ws, rows_of(ws));
+}
+
+void GpuOps::hyper_inject(bool mlp, Workspace& ws) {
+    const int rows = rows_of(ws);
+    [encoder setComputePipelineState:hyper_inject_kernel];
+    set_buffer(encoder, {ws.residual}, 0), set_buffer(encoder, {ws.projected}, 1);
+    set_buffer(encoder, {mlp ? ws.mlp_inject : ws.attention_inject}, 2);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(spec.hidden, spec.hyper_streams, rows)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void GpuOps::mix_final_streams(Workspace& ws) { mix_streams(mixer, {ws.normalized}, {}, ws, rows_of(ws)); }
 
 void GpuOps::full_attention(int i, Workspace& ws) {
     begin(ws);

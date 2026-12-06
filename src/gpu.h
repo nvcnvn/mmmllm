@@ -52,6 +52,13 @@ public:
     void attention_output(int i, Workspace& ws);         // after_attention = residual + o_proj(attention_result)
     void dense_mlp(int i, Workspace& ws);                // residual = after_attention + SwiGLU(norm(after_attention))
     void final_norm(Workspace& ws);                      // residual, in place
+    // Hyper-connections (spec.hyper_streams > 1: ws.residual holds the streams, [rows, streams * hidden]).
+    // hyper_mix: layer i's attention (mlp false) or MLP connection: residual -> normalized (the block's input) and the
+    // block's per-stream inject (ws.attention_inject / mlp_inject). hyper_inject: residual += projected * that inject.
+    // mix_final_streams: the model's last connection (hyper_connection_mixer) -> normalized.
+    void hyper_mix(int i, bool mlp, Workspace& ws);
+    void hyper_inject(bool mlp, Workspace& ws);
+    void mix_final_streams(Workspace& ws);
 
     // Arena steps (gpu.py attn): ws.query / key / value / query_gate of ws.request_count rows x ws.tokens_per_request
     // tokens -> ws.attention_result [requests, tokens, heads * head_dim]. ws.step_table: this step's StepTables copy
@@ -123,8 +130,17 @@ private:
     void bind_weights(id<MTLComputePipelineState> kernel, const QuantizedWeights& weights, Buf input);
     void sum_split_parts(Buf output, int rows, int out_size, int split_count, int split_stride);
 
+    struct HyperConnection {
+        Buf norm;                   // hc_norm.weight [streams * hidden]
+        QuantizedWeights down, up;  // input_mix_weight_down [lowrank (+ streams)], input_mix_weight_up
+    };
+    HyperConnection hyper_connection(const Weights& weights, const std::string& prefix);
+    void mix_streams(const HyperConnection& hyper, Buf mixed, Buf inject, Workspace& ws, int rows);
+    HyperConnection mixer;
+
     struct Layer {
         bool is_linear;
+        HyperConnection attention_hyper, mlp_hyper;  // Qwen4 (no attention_norm / feed_forward_norm)
         int full_index = -1;  // index among full layers (its keys / values in a unit)
         Buf attention_norm, feed_forward_norm;
         // attention_output: o_proj (full) or out_proj (linear)
@@ -198,6 +214,7 @@ private:
     id<MTLComputePipelineState> multiply_decode_rows[2][2];
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
+    id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
     id<MTLComputePipelineState> rotate_positions_kernel, write_keys_values_kernel, attention_short_context,
         attention_long_context_blocks[2], attention_long_context_combine, sigmoid_gate_kernel;

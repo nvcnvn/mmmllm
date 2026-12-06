@@ -106,6 +106,9 @@ struct Workspace {
     id<MTLBuffer> after_attention, normalized, projected, gate_values, up_values, query_and_gate, partial_sums;
     id<MTLBuffer> attention_heads, two_pass_partials, two_pass_sums, two_pass_maxes, gathered_keys, gathered_values;
     id<MTLBuffer> attention_scores, normalized_query_key, decay, update_rate, next_token_ids;
+    // Hyper-connections (Qwen4): hyper_normed / hyper_up [rows, streams * hidden], hyper_down [rows, lowrank + streams],
+    // hyper_low [rows, lowrank]; attention_inject / mlp_inject [rows, streams] float, each kept until its block's output.
+    id<MTLBuffer> hyper_normed, hyper_up, hyper_down, hyper_low, attention_inject, mlp_inject;
 };
 
 // Per-step uint32 unit lists the GPU reads, 2 copies by step parity (memory-design "Step tables").
