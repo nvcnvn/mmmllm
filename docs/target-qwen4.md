@@ -263,12 +263,20 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Not yet: the ANE lane's weight/arena split for Qwen4. Segment i holds `ple` before the attention block, and the MoE (`route`, `experts`) splits the weight run. That's group 6.
 
 ## 5. Lanes, engine, caches, chat (GPU)
-- [ ] **N-gram CPU handoff in decode:**
+- [x] **N-gram CPU handoff in decode:**
   - the GPU signals a shared event after sampling;
   - the CPU hashes and fills the rows for every batch row, then signals back;
   - the step's command buffer waits only before layer 1.
 
   **Check:** a lane test with the 4-layer stack: the rows the CPU filled for each step equal the rows for the tokens the GPU picked. Print the wait per step in µs (p50 / p99), with a cold and a warm page cache.
+
+  **Done:** `embed_ngrams` (lanes.mm) keeps a request's last 2 tokens in its state span, after the PLE window and stored ^ eos, so a zeroed slot reads as eos.
+  - Prefill hashes a chunk at submit.
+  - Decode hashes rows with a known token at submit. For a row fed on the GPU, a listener on `event` (step N done) hashes it, then sets `ngram_event` = N + 2.
+  - Step N + 1 splits its encoder before `ple` (fence plus `encodeWaitForEvent`), so layer 0 runs meanwhile.
+  - Speculative decoding and ANE prefill refuse n-gram models.
+  - `test_qwen4 lanes`: the spec cut to layers 0–3, a real prefill lane plus a decode lane with 5 fed steps, 2 in flight. All 6 steps' embeddings equal the CPU's for the chosen tokens, byte for byte.
+  - **Not yet:** the wait per step in µs, cold and warm. It needs full-model decode, so it moves to group 7's speed item.
 - [ ] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
 - [ ] **Chat template:** by default the template adds a system turn, "Reasoning effort is set to high." It's still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
 - [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.

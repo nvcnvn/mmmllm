@@ -24,6 +24,7 @@
 
 #include "ane.h"
 #include "gpu.h"
+#include "ngram.h"
 #include "program.h"
 
 namespace mllm {
@@ -54,6 +55,12 @@ struct DecodeWork {
     std::vector<DecodeRow> rows;
 };
 
+// Qwen4's n-gram layer, on the CPU: the embedding of the table rows of `tokens` (n of them, after what the request saw
+// so far) into out. The request's last ngram_size - 1 tokens live in its state span after the layer's conv window,
+// each ^ eos, so the zeros of a fresh slot read as eos (mlx-lm's cache slot 3); a prefix-cache snapshot copies them.
+void embed_ngrams(const NGram& ngram, const Memory& mem, const std::vector<uint32_t>& state_slots, const int32_t* tokens,
+                  int n, uint16_t* out);
+
 // One command buffer on queue: encode_work encodes into workspace.encoder (concurrent: as the decode lane's). Waits;
 // returns GPU seconds.
 double encode_and_wait(id<MTLCommandQueue> queue, Workspace& workspace, const std::function<void()>& encode_work,
@@ -64,6 +71,7 @@ public:
     // ane: weight steps on the Neural Engine (chunk_tokens must be its compiled S), arena steps with ane->gpu;
     // nullptr: all on the GPU
     PrefillLane(GpuOps& ops, Memory& mem, int chunk_tokens, int max_context, AneOps* ane = nullptr);
+    std::optional<NGram> ngram;  // Qwen4's n-gram layer: each chunk's rows are hashed at submit
     ~PrefillLane();
     bool busy() const { return !in_flight.empty(); }
     // ANE: two chunks in flight, of any requests (a request's later chunk runs each layer's attention after its
@@ -155,11 +163,21 @@ public:
     id<MTLSharedEvent> event;  // signaled with step + 1 when a step completes
     id<MTLFence> fence;        // step N + 1 waits for step N's last dispatch
     bool fail_next = false;    // tests: the next submit throws (engine abort path)
+    // tests: the n-gram rows' embedding step `step` used ([rows, ple_embed_dim] bf16), until step + 2 is submitted
+    const uint16_t* ngram_embedding(uint64_t step) const {
+        return (const uint16_t*)workspaces[step % 2].ngram_embedding.contents;
+    }
 
 private:
     GpuOps& ops;
     Memory& mem;
     const Program program;
+    // Qwen4's n-gram layer: the CPU hashes each row's token into table rows (ngram.h). A row fed on the GPU gets its
+    // token when step N completes: a listener on `event` hashes it then and signals ngram_event = N + 2, which step
+    // N + 1 waits for right before its n-gram layer (layer 0 runs meanwhile).
+    std::optional<NGram> ngram;
+    id<MTLSharedEvent> ngram_event;
+    MTLSharedEventListener* ngram_listener;
     // by step parity: the CPU writes step N + 1's token_ids and reads N's next_token_ids / next_token_scores meanwhile
     Workspace workspaces[2];
     StepTables step_tables;
@@ -172,6 +190,7 @@ private:
     std::deque<InFlightStep> in_flight;
     bool write_step_inputs(const DecodeWork& work, Workspace& workspace, std::vector<int>& source_rows);
     void encode_round(const DecodeWork& work, Workspace& workspace);
+    void write_ngrams(const DecodeWork& work, Workspace& workspace, const std::vector<int>& source_rows);
 };
 
 }  // namespace mllm

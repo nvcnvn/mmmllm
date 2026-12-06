@@ -51,6 +51,21 @@ static id<MTLCommandBuffer> encode_and_commit(id<MTLCommandQueue> queue, Workspa
     return command_buffer;
 }
 
+void embed_ngrams(const NGram& ngram, const Memory& mem, const std::vector<uint32_t>& state_slots, const int32_t* tokens,
+                  int n, uint16_t* out) {
+    const int eos = mem.spec.eos, keep = mem.spec.ngram_size - 1;
+    const size_t unit = mem.arena.unit_bytes, start = mem.ple_state_offset(mem.spec.ple_layers.at(0)) + mem.ple_conv_bytes;
+    auto at = [&](int j) {
+        const size_t x = start + j * sizeof(int32_t);
+        return (int32_t*)((uint8_t*)mem.arena_buffer.contents + (size_t)state_slots.at(x / unit) * unit + x % unit);
+    };
+    std::vector<int32_t> history(keep), rows((size_t)n * ngram.heads());
+    for (int j = 0; j < keep; j++) history[j] = *at(j) ^ eos;
+    ngram.rows(history, tokens, n, rows.data());
+    ngram.embed(rows.data(), n, out);
+    for (int j = 0; j < keep; j++) *at(j) = history[j] ^ eos;
+}
+
 double encode_and_wait(id<MTLCommandQueue> queue, Workspace& workspace, const std::function<void()>& encode_work,
                        bool concurrent) {
     @autoreleasepool {
@@ -92,6 +107,10 @@ PrefillLane::PrefillLane(GpuOps& ops, Memory& mem, int chunk_tokens, int max_con
       ane(ane), fence([mem.device newFence]) {
     if (ane && ane->S != chunk_tokens)
         throw std::invalid_argument("ANE prefill: chunk must equal the blocks' compiled S");
+    if (!mem.spec.ple_layers.empty()) {
+        if (ane) throw std::invalid_argument("ANE prefill doesn't run n-gram models yet (docs/target-qwen4.md group 6)");
+        ngram.emplace(mem.spec, 0);
+    }
     if (ane) {
         // the second workspace shares the first's GPU scratch, with inputs and outputs of its own
         const Workspace own = mem.workspace(chunk_tokens, 1);
@@ -241,6 +260,9 @@ void PrefillLane::submit(PrefillWork work) {
         workspace.request_count = 1, workspace.tokens_per_request = work.n_valid();
         std::copy(work.tokens.begin(), work.tokens.end(), (int32_t*)workspace.token_ids.contents);
         ((int32_t*)workspace.token_ids.contents)[work.n_valid()] = work.next_token;  // encode_mtp's last row
+        if (ngram)  // one chunk in flight on the GPU: the workspace's rows are free
+            embed_ngrams(*ngram, mem, work.state_slots, work.tokens.data(), work.n_valid(),
+                         (uint16_t*)workspace.ngram_embedding.contents);
         workspace.step_table = step_tables.begin(chunks_committed + 1, event.signaledValue);
         step_tables.write(workspace.step_table, {{work.start_pos, work.n_valid(), work.pages, work.state_slots}});
         chunks_committed++;
@@ -334,6 +356,41 @@ DecodeLane::DecodeLane(GpuOps& ops, Memory& mem, int max_batch, int max_context)
       step_tables(mem.step_tables(max_batch, max_context)), verify_tables(mem.step_tables(DRAFTS + 2, max_context)),
       chain_tables{mem.step_tables(1, max_context)} {
     static_assert(DRAFTS == 2, "chain_tables' initializer");
+    if (!mem.spec.ple_layers.empty()) {
+        ngram.emplace(mem.spec, 0);
+        ngram_event = [mem.device newSharedEvent];
+        ngram_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("mllm.ngram", DISPATCH_QUEUE_SERIAL)];
+    }
+}
+
+// Step work.step's n-gram rows: a row with its token now, a fed row once step N = work.step - 1 has chosen it (on
+// the listener's queue, in step order); then ngram_event = work.step + 1
+void DecodeLane::write_ngrams(const DecodeWork& work, Workspace& workspace, const std::vector<int>& source_rows) {
+    const int width = mem.spec.ple_embed_dim;
+    uint16_t* out = (uint16_t*)workspace.ngram_embedding.contents;
+    std::vector<std::pair<int, std::vector<uint32_t>>> fed;  // (row, its state units)
+    for (size_t b = 0; b < work.rows.size(); b++) {
+        const DecodeRow& row = work.rows[b];
+        if (row.token >= 0) embed_ngrams(*ngram, mem, row.state_slots, &row.token, 1, out + b * width);
+        else fed.emplace_back((int)b, row.state_slots);
+    }
+    const uint64_t ready = work.step + 1;
+    if (fed.empty()) {
+        ngram_event.signaledValue = ready;
+        return;
+    }
+    const NGram* hasher = &*ngram;
+    const Memory* memory = &mem;
+    const int32_t* chosen = (const int32_t*)workspaces[(work.step + 1) % 2].next_token_ids.contents;
+    const std::vector<int> sources = source_rows;
+    id<MTLSharedEvent> ready_event = ngram_event;
+    [event notifyListener:ngram_listener
+                  atValue:work.step
+                    block:^(id<MTLSharedEvent>, uint64_t) {
+                      for (const auto& [b, state_slots] : fed)
+                          embed_ngrams(*hasher, *memory, state_slots, &chosen[sources[b]], 1, out + b * width);
+                      ready_event.signaledValue = ready;
+                    }];
 }
 
 void DecodeLane::submit(DecodeWork work) {
@@ -350,6 +407,10 @@ void DecodeLane::submit(DecodeWork work) {
         assert(!speculative || (row_count == 1 && in_flight.empty() && ops.has_mtp()));
         std::vector<int> source_rows(row_count, -1);  // fed rows: their row in the step in flight
         const bool any_fed = !speculative && write_step_inputs(work, workspace, source_rows);
+        if (ngram) {
+            if (speculative) throw std::invalid_argument("speculative decoding doesn't run n-gram models");
+            write_ngrams(work, workspace, source_rows);
+        }
         id<MTLCommandBuffer> command_buffer = [queue commandBuffer];
         workspace.encoder = [command_buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         // Defensive today: a row in both step N and N + 1 is fed, and feeding reads N's next_token_ids, a tracked
@@ -362,7 +423,17 @@ void DecodeLane::submit(DecodeWork work) {
         } else {
             if (any_fed)
                 ops.feed_previous_tokens(workspace, workspaces[(work.step + 1) % 2].next_token_ids, source_rows);
-            encode_segments(ops, workspace, program, 0, mem.spec.n_layers() + 1);
+            for (const auto& segment : program.segments)
+                for (const Step& step : segment) {
+                    if (step.op == Op::ple) {  // the CPU's n-gram rows (write_ngrams) from here on
+                        [workspace.encoder updateFence:fence];
+                        [workspace.encoder endEncoding];
+                        [command_buffer encodeWaitForEvent:ngram_event value:work.step + 1];
+                        workspace.encoder = [command_buffer computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        [workspace.encoder waitForFence:fence];
+                    }
+                    encode(ops, workspace, step);
+                }
             std::vector<SampleParams> sampler_params;
             for (const DecodeRow& row : work.rows) sampler_params.push_back(row.sampler);
             ops.pick_next_tokens(workspace, sampler_params);
@@ -444,6 +515,8 @@ std::vector<std::pair<int, int>> DecodeLane::poll() {
         for (const InFlightStep& step : in_flight) {
             if (step.command_buffer.status != MTLCommandBufferStatusError) continue;
             auto error = command_buffer_failed("DecodeLane", step.command_buffer);
+            // a step after the failed one may wait for n-gram rows its listener never writes
+            if (ngram) ngram_event.signaledValue = std::max(ngram_event.signaledValue, in_flight.back().work.step + 1);
             wait();
             // a failed command buffer may skip its signal: units released at its step would stay pending for
             // good. Everything committed has completed now, so mark it done (one queue, in order).

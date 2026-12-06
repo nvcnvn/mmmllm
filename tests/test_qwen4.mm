@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, lanes, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -363,6 +363,58 @@ struct Qwen4Test {
         memory.freeze();
     }
 
+    // The lanes on layers 0-3 (the spec cut there): the prefill lane takes A's prompt but its last token, the decode
+    // lane that token and then 5 steps fed on the GPU, 2 in flight. Each step's n-gram embedding equals the CPU's for
+    // the token the step before chose (the listener's handoff), byte for byte.
+    void lanes() {
+        mllm::ModelSpec cut = model;
+        cut.kinds.resize(4);
+        mllm::Memory lane_memory(cut, device, (mllm::Memory::state_units_of(cut) + 32) * mllm::Memory::unit_of(cut));
+        mllm::GpuOps lane_ops(lane_memory, weights);
+        mllm::PrefillLane prefill(lane_ops, lane_memory, 600, 4096);
+        mllm::DecodeLane decode(lane_ops, lane_memory, 8, 4096);
+        lane_memory.freeze();
+        std::vector<uint32_t> state, pages;
+        for (uint32_t u = 0; u < lane_memory.state_units; u++) state.push_back(u);
+        for (uint32_t p = 0; p < 32; p++) pages.push_back(lane_memory.state_units + p);
+        const mllm::Tensor& ids = reference.at("c0/ids");
+        const std::vector<int> prompt((const int32_t*)reference.data(ids), (const int32_t*)reference.data(ids) + ids.shape[1]);
+        const int last = (int)prompt.size() - 1;
+        prefill.submit({0, std::vector<int>(prompt.begin(), prompt.end() - 1), 0, pages, state, prompt[last]});
+        while (prefill.busy()) prefill.wait_oldest(), prefill.poll();
+
+        const mllm::NGram ngram(model, 0);
+        std::vector<int32_t> history(model.ngram_size - 1, model.eos), rows(ngram.heads());
+        std::vector<int32_t> rows_all((size_t)last * ngram.heads());
+        ngram.rows(history, prompt.data(), last, rows_all.data());
+        std::vector<uint16_t> want(model.ple_embed_dim);
+        int token = prompt[last], matched = 0;
+        const int steps = 6;
+        uint64_t submitted = 0;  // steps 0, 1, ...: step 0 has the prompt's last token, the rest are fed
+        auto submit = [&] {
+            const int step = (int)submitted++;
+            decode.submit({(uint64_t)step, {{0, step ? -1 : token, last + step, pages, state, {}, -1, {}}}});
+        };
+        submit(), submit();
+        for (uint64_t step = 0; step < steps; step++) {
+            std::vector<std::pair<int, int>> finished;
+            for (int tries = 0; finished.empty() && tries < 60; tries++) decode.wait_oldest(), finished = decode.poll();
+            if (finished.size() != 1) {
+                printf("  step %llu never finished  FAIL\n", step);
+                ok = false;
+                return;
+            }
+            ngram.rows(history, &token, 1, rows.data());
+            ngram.embed(rows.data(), 1, want.data());
+            matched += !memcmp(decode.ngram_embedding(step), want.data(), want.size() * sizeof(uint16_t));
+            token = finished[0].second;  // what the next step was fed
+            if (submitted < steps) submit();
+        }
+        printf("  decode steps whose n-gram rows match the chosen tokens: %d of %d%s\n", matched, steps,
+               matched == steps ? "" : "  FAIL");
+        ok &= matched == steps;
+    }
+
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
     void ple() {
         const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
@@ -431,7 +483,8 @@ int main(int argc, char** argv) {
                                                                     {"attention", &Qwen4Test::attention},
                                                                     {"ple", &Qwen4Test::ple},
                                                                     {"indexer", &Qwen4Test::indexer},
-                                                                    {"stack", &Qwen4Test::stack}};
+                                                                    {"stack", &Qwen4Test::stack},
+                                                                    {"lanes", &Qwen4Test::lanes}};
     if (argc == 1 || std::string(argv[1]) == "workspace") printf("workspace\n"), test.workspace();
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
