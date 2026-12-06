@@ -109,7 +109,7 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
 - [x] State slot: conv + delta for each linear layer, as today. The n-gram layer adds its short-conv state ((k−1)·dilation = 9 rows × 8192 bf16) and the last 2 tokens. **Check:** `state_units_of` matches a hand count, and `test_memory_fuzz` passes; mirror the Sim if admit/snapshot changes.
 
   **Done:** `Memory::ple_state_offset(layer)` follows every linear layer's state; `ple_conv_bytes` is 147 KiB. The slot is 79 units (63 MB, nearly all of it the 30 recurrent states). `test_memory_fuzz` passes unchanged, because the Sim sees only unit counts.
-- [ ] Workspace for chunk 1024 × max batch:
+- [x] Workspace for chunk 1024 × max batch:
   - the streams, 4 × hidden wide;
   - the MoE buffers: router logits (fp32), top-8 ids and weights, per-expert row lists, expert outputs;
   - the indexer's scores and selection;
@@ -118,9 +118,20 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   **Check:** with the Qwen4 spec, nothing allocates after `freeze()` (the existing assert), and the test prints the workspace size.
 
   *Moved to group 4.* The buffers are added with the kernels that use them (group 3), and the no-allocation check runs once the Qwen4 path allocates (item 4.1).
-- [ ] Budget: `src/budget.h` counts the GPU weights (~19 GB), the ANE's compiled weights (~3.6 GB when ANE prefill is on), and ~25 KB of KV per token. The n-gram tables are file-backed and stay out of the budget. **Check:** `test_budget`: a 64 GB machine gets the expected `max_ctx`, and a 24 GB machine refuses with a message that names the model size.
+
+  **Done:**
+  - `test_qwen4 workspace` allocates the engine's three workspaces at chunk 1024, batch 16, 32k: **1044.8 MiB**. The indexer's scores are 32 MiB of that.
+  - It then calls `freeze()`, and every other module runs frozen: nothing allocates.
+- [x] Budget: `src/budget.h` counts the GPU weights (~19 GB), the ANE's compiled weights (~3.6 GB when ANE prefill is on), and ~25 KB of KV per token. The n-gram tables are file-backed and stay out of the budget. **Check:** `test_budget`: a 64 GB machine gets the expected `max_ctx`, and a 24 GB machine refuses with a message that names the model size.
 
   *Moved to group 4.* `workspace_estimate` mirrors the workspace buffers by hand, so it waits for item 2.3. The weights side already works: the engine's weights bytes are the cache's tensors, 19.7 GB, without the n-gram tables.
+
+  **Done:**
+  - `workspace_estimate` adds the streams and the hyper-connection, indexer, n-gram and MoE buffers per row: 1075.8 MiB, 3% above the measured size.
+  - `fit()` (main.mm) counts weights with `gpu_reads`. Qwen4's names have no `language_model.` prefix, so the old count would have read 0.
+  - The big defaults (12 GiB arena, 32k) now go by weights > 8 GB, not by a 2 MiB unit: Qwen4's unit is 800 KiB.
+  - `test_budget`: this Mac keeps 12 GiB / 32k. A 24 GB Mac refuses with "this model needs 20.2 GB … (weights 19.70 GB …)" and suggests the 9B.
+  - The ANE surfaces' estimate for Qwen4 waits for group 6.
 
 ## 3. GPU kernels and `GpuOps`, one module at a time
 Each module becomes a `GpuOps` op for one step kind (`program.h` `Op`), so `GpuOps` doesn't branch on the model. The model's layer order lives in `program.mm` (item 4.1, docs/models.md).

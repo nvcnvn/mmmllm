@@ -24,6 +24,14 @@ int main() {
     // state_units_of
     struct Model { ModelSpec spec; size_t weights, unit, state_units; } small{shape(24, 1024, 8, 2, 16), 420000000, 384 << 10, 50},
         big{shape(64, 5120, 24, 4, 48), 15130000000, 2 * MiB, 74};
+    // Qwen4-35B-A3B: hyper-connections, MoE, the QSA indexer, an n-gram layer (its tables stay on the CPU, outside the
+    // weights); 19.7 GB, 800 KiB units, a 79-unit state slot
+    ModelSpec qwen4_spec = shape(40, 2048, 16, 2, 32);
+    qwen4_spec.hyper_streams = 4, qwen4_spec.hyper_lowrank = 256, qwen4_spec.experts = 256, qwen4_spec.experts_per_token = 8;
+    qwen4_spec.expert_intermediate = 512, qwen4_spec.shared_expert_intermediate = 512, qwen4_spec.indexer_heads = 4;
+    qwen4_spec.indexer_head_dim = 128, qwen4_spec.indexer_budget = 2048, qwen4_spec.indexer_compress_ratio = 4;
+    qwen4_spec.ple_layers = {1}, qwen4_spec.ple_embed_dim = 2048, qwen4_spec.ngram_size = 3;
+    const Model qwen4{qwen4_spec, 19700000000, 800 << 10, 79};
     auto plan = [&](const Model& m, double budget_gb, EngineSizes defaults, EngineSizes flags = {}, bool ane = false) {
         return plan_memory(m.spec, m4_pro, ane ? 1024 : 512, ane, m.weights, m.unit, m.state_units,
                            (size_t)(budget_gb * 1e9), defaults, flags);
@@ -36,7 +44,7 @@ int main() {
     const struct { const Model& m; int chunk, ctx; bool ane; double mib; } measured[] = {
         {small, 512, 4096, false, 98.3},  {small, 512, 16384, false, 174.4}, {small, 512, 65536, false, 470.7},
         {big, 512, 32768, false, 580.1},  {small, 1024, 4096, true, 389.6},  {small, 1024, 16384, true, 513.7},
-        {big, 1024, 32768, true, 2991.8}};
+        {big, 1024, 32768, true, 2991.8}, {qwen4, 1024, 32768, false, 1044.8}};
     for (const auto& w : measured) {
         const double estimate = workspace_estimate(w.m.spec, m4_pro, w.chunk, 16, w.ctx, w.ane) / double(MiB);
         CHECK(estimate >= w.mib && estimate < w.mib * 1.05);
@@ -76,6 +84,14 @@ int main() {
     CHECK(mid_ane.error.empty() && mid_ane.sizes.arena + 2 * GiB < mid.sizes.arena &&
           big.weights + workspace_estimate(big.spec, m4_pro, 1024, 16, mid_ane.sizes.max_context, true) +
                   mid_ane.sizes.arena <= 22.9e9 * 0.9);
+
+    // Qwen4: this Mac keeps the big defaults (12 GiB arena, 32k); a 24 GB Mac refuses, naming what the model needs
+    MemoryPlan qwen4_here = plan(qwen4, 55.66, big_generate);
+    CHECK(qwen4_here.error.empty() && qwen4_here.lowered.empty() && qwen4_here.sizes.max_context == 32768 &&
+          qwen4_here.sizes.arena == 12 * GiB);
+    const std::string qwen4_24 = plan(qwen4, 17.18, big_generate).error;
+    CHECK(qwen4_24.find("this model needs") != std::string::npos && qwen4_24.find("weights 19.70 GB") != std::string::npos);
+    printf("Qwen4 on a 24 GB Mac: %s\n", qwen4_24.c_str());
 
     // a tight budget: max_ctx halves until the arena holds one request; below 4096, an error with no smaller model
     MemoryPlan tight = plan(small, 0.8, small_generate);

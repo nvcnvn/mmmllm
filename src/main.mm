@@ -416,17 +416,17 @@ static int prefill_chunk(const std::string& prefill_on) {
 }
 
 // The engine's sizes on this Mac (budget.h): the flags given, the rest the defaults shrunk to fit the GPU's working
-// set ($MLLM_GPU_BUDGET_GB in GB overrides it, to try a smaller Mac's). Defaults by unit size: 2 MiB units (27B) get
+// set ($MLLM_GPU_BUDGET_GB in GB overrides it, to try a smaller Mac's). Defaults by weights: past 8 GB (27B, Qwen4 35B)
 // target-27b.md's 12 GiB arena and max_ctx 32k, smaller models the command's arena and 16k. Throws before loading.
 static mllm::EngineSizes fit(const std::string& model, const std::string& prefill_on, double default_gib,
                              int max_batch, bool batch_given) {
     const mllm::ModelSpec spec = mllm::spec::load(model);
     const size_t unit = mllm::Memory::unit_of(spec);
-    const bool big = unit >= (2u << 20);
     size_t weights = 0;  // what Weights loads (the headers only are read here)
     for (const auto& [name, tensor] : mllm::Safetensors(spec.path).tensors)
-        if (name.starts_with("language_model.")) weights += tensor.nbytes;
+        if (mllm::gpu_reads(spec, name)) weights += tensor.nbytes;
     if (spec.mtp) weights += std::filesystem::file_size(spec.mtp_file);
+    const bool big = weights > 8e9;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     size_t budget = device.recommendedMaxWorkingSetSize;
     if (const char* budget_gb = getenv("MLLM_GPU_BUDGET_GB")) {

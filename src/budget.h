@@ -27,8 +27,20 @@ inline size_t workspace_estimate(const ModelSpec& s, GpuClass gpu, int chunk, in
     // bf16 elements per row: Memory::workspace's buffers, then GpuOps::workspace's
     const size_t row_bytes = 2 * (s.hidden + std::max(q, lv) + 2 * q + 2 * kv + conv + lv + 2 * lvh + 2 +
                                   3 * s.hidden + 2 * ff + 3 * q + conv + 3 * lvh);
+    // Qwen4 (0 otherwise): the other residual streams and the hyper-connection buffers, the indexer's (its scores
+    // max_context / 4 per row), the n-gram layer's, the router's and each row's top-k expert pairs
+    const size_t streams = (size_t)s.hyper_streams * s.hidden, k = s.experts_per_token;
+    size_t extra_row_bytes = 0;
+    if (s.hyper_streams > 1)
+        extra_row_bytes += 2 * (streams - s.hidden + 2 * streams + 2 * s.hyper_lowrank + s.hyper_streams) + 8 * s.hyper_streams;
+    if (s.indexer_heads)
+        extra_row_bytes += 2 * (2 * s.indexer_heads + 1) * s.indexer_head_dim +
+                           4 * ((size_t)max_context / s.indexer_compress_ratio + s.indexer_budget / s.indexer_compress_ratio + 1);
+    if (!s.ple_layers.empty()) extra_row_bytes += 2 * (s.ple_embed_dim + 5 * streams + s.hidden);
+    if (s.experts)
+        extra_row_bytes += 4 * s.experts + 16 * k + 2 * k * (2 * s.hidden + 2 * (size_t)s.expert_intermediate) + 2 * s.hidden + 2;
     auto one = [&](int rows, int batch) {
-        size_t bytes = std::max(rows, batch) * row_bytes + (size_t)batch * s.vocab_size * 2 + 512 * 32 * 32 * 4;
+        size_t bytes = std::max(rows, batch) * (row_bytes + extra_row_bytes) + 4 * (size_t)s.experts + (size_t)batch * s.vocab_size * 2 + 512 * 32 * 32 * 4;
         size_t partial_rows = (size_t)batch * s.query_heads * two_pass_blocks(gpu, max_context, heads_per_kv);
         for (int queries = 1; queries <= std::min({rows, 8, 32 / heads_per_kv}); queries++)
             partial_rows = std::max(partial_rows, (size_t)queries * s.query_heads *

@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "budget.h"
 #include "gpu.h"
 #include "lanes.h"
 #include "safetensors.h"
@@ -347,6 +348,21 @@ struct Qwen4Test {
         }
     }
 
+    // The engine's workspaces (lanes.mm: the prefill lane's chunk 1024 and the decode lane's two of max_batch 16) at
+    // 32k context against budget.h's workspace_estimate (at most 5% above); then the memory freezes, so every module
+    // after this one checks that nothing allocates while it runs
+    void workspace() {
+        const size_t before = memory.allocated;
+        ops.workspace(1024, 1, 32768), ops.workspace(1, 16, 32768), ops.workspace(1, 16, 32768);
+        const double got = (memory.allocated - before) / 1048576.0;
+        const double estimate = mllm::workspace_estimate(model, mllm::gpu_class(device.architecture.name.UTF8String),
+                                                         1024, 16, 32768) / 1048576.0;
+        const bool pass = estimate >= got && estimate <= got * 1.05;
+        ok &= pass;
+        printf("  workspaces %.1f MiB, workspace_estimate %.1f MiB%s\n", got, estimate, pass ? "" : "  FAIL");
+        memory.freeze();
+    }
+
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
     void ple() {
         const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
@@ -416,6 +432,7 @@ int main(int argc, char** argv) {
                                                                     {"ple", &Qwen4Test::ple},
                                                                     {"indexer", &Qwen4Test::indexer},
                                                                     {"stack", &Qwen4Test::stack}};
+    if (argc == 1 || std::string(argv[1]) == "workspace") printf("workspace\n"), test.workspace();
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());
