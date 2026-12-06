@@ -184,7 +184,7 @@ void GpuOps::load_kernels() {
     hyper_gates_kernel = pipeline(@"hyper_gates");
     hyper_mix_kernel = pipeline(@"hyper_mix");
     hyper_inject_kernel = pipeline(@"hyper_inject");
-    route_kernel = pipeline(@"route");
+    route_logits_kernel = pipeline(@"route_logits"), route_top_k_kernel = pipeline(@"route_top_k");
     ple_gate_kernel = pipeline(@"ple_gate");
     tile_streams_kernel = pipeline(@"tile_streams");
     indexer_inputs_kernel = pipeline(@"indexer_inputs");
@@ -669,12 +669,18 @@ void GpuOps::hyper_inject(bool mlp, Workspace& ws) {
 
 void GpuOps::route(int i, Workspace& ws) {
     const int rows = rows_of(ws);
-    [encoder setComputePipelineState:route_kernel];
+    assert(spec.experts % 8 == 0 && spec.experts <= 256 && spec.experts_per_token <= 16);
+    [encoder setComputePipelineState:route_logits_kernel];
     set_buffer(encoder, {ws.normalized}, 0), set_buffer(encoder, layers.at(i).router, 1);
-    set_buffer(encoder, {ws.router_logits}, 2), set_buffer(encoder, {ws.expert_ids}, 3);
-    set_buffer(encoder, {ws.expert_weights}, 4), set_value(encoder, spec.hidden, 5), set_value(encoder, spec.experts, 6);
-    set_value(encoder, spec.experts_per_token, 7);
-    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    set_buffer(encoder, {ws.router_logits}, 2), set_value(encoder, spec.hidden, 3), set_value(encoder, spec.experts, 4);
+    set_value(encoder, rows, 5);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(spec.experts / 8, (rows + 7) / 8, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder setComputePipelineState:route_top_k_kernel];
+    set_buffer(encoder, {ws.router_logits}, 0), set_buffer(encoder, {ws.expert_ids}, 1);
+    set_buffer(encoder, {ws.expert_weights}, 2), set_value(encoder, spec.experts, 3);
+    set_value(encoder, spec.experts_per_token, 4);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
 // SwitchGLU's gate / up / down for every (row, pick) pair: few rows by expert_qmv on the pairs in order, more sorted

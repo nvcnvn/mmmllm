@@ -2,42 +2,53 @@
 // (tests/test_qwen4.mm): not MLX's ops.
 #include "mlx/backend/metal/kernels/utils.h"
 
-// The router: logits = float(x) @ float(gate)ᵀ [rows, E] (fp32, as mlx-lm casts x), then the top K experts by logit
-// (ids, descending) and the softmax over their logits (weights). One threadgroup of 256 threads per row: simdgroup g
-// takes experts g, g + 8, ...; lanes split the hidden size. E <= 256, K <= 16, hidden <= 4096.
-// Grid: (256, rows) threads, threadgroup (256, 1).
-[[kernel]] void route(const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* gate [[buffer(1)]],
-                      device float* logits [[buffer(2)]], device int* ids [[buffer(3)]],
-                      device float* weights [[buffer(4)]], constant int& hidden [[buffer(5)]],
-                      constant int& experts [[buffer(6)]], constant int& top_k [[buffer(7)]],
-                      uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
-                      uint simd [[simdgroup_index_in_threadgroup]], uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float xs[4096];
-  threadgroup float scores[256];
-  const device bfloat16_t* x_row = x + size_t(row) * hidden;
-  for (int i = tid; i < hidden; i += 256) xs[i] = float(x_row[i]);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int e = simd; e < experts; e += 8) {
-    const device bfloat16_t* w = gate + size_t(e) * hidden;
+// The router: logits = float(x) @ float(gate)ᵀ [rows, E] (fp32, as mlx-lm casts x). A threadgroup of 8 simdgroups takes
+// 8 experts (simdgroup g: expert 8 * group.x + g) for up to 8 rows (group.y), so the gate is read once per 8 rows
+// and a decode step spreads over E / 8 threadgroups; lanes split the hidden size, then simd_sum (the same order for
+// any row count). Grid: threadgroups (E / 8, ceil(rows / 8)), threads (256, 1).
+[[kernel]] void route_logits(const device bfloat16_t* x [[buffer(0)]], const device bfloat16_t* gate [[buffer(1)]],
+                             device float* logits [[buffer(2)]], constant int& hidden [[buffer(3)]],
+                             constant int& experts [[buffer(4)]], constant int& rows [[buffer(5)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                             uint simd [[simdgroup_index_in_threadgroup]]) {
+  const int e = group.x * 8 + simd;
+  const device bfloat16_t* w = gate + size_t(e) * hidden;
+  for (int row = group.y * 8; row < min(rows, int(group.y) * 8 + 8); row++) {
+    const device bfloat16_t* x_row = x + size_t(row) * hidden;
     float sum = 0;
-    for (int i = lane; i < hidden; i += 32) sum += xs[i] * float(w[i]);
+    for (int i = lane; i < hidden; i += 32) sum += float(x_row[i]) * float(w[i]);
     sum = simd_sum(sum);
-    if (lane == 0) scores[e] = sum;
+    if (lane == 0) logits[size_t(row) * experts + e] = sum;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int e = tid; e < experts; e += 256) logits[size_t(row) * experts + e] = scores[e];
-  if (tid != 0) return;
-  // ponytail: one thread picks the top K by K scans (K * E compares, ~2k at Qwen4's 8 x 256); a parallel
-  // selection if the router ever shows in a profile
+}
+
+// The top K experts by logit (ids, descending; ties to the lower id) and the softmax over their logits (weights).
+// One simdgroup per row: lane l holds experts l, l + 32, ...; each pick is a simd_max, then the lowest id holding it.
+// E <= 256, K <= 16. Grid: threadgroups (rows), threads (32).
+[[kernel]] void route_top_k(const device float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
+                            device float* weights [[buffer(2)]], constant int& experts [[buffer(3)]],
+                            constant int& top_k [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  float score[8];
+  uint taken = 0;  // bit j: expert lane + 32 j picked (or past E)
+  for (int j = 0; j < 8; j++) {
+    const int e = lane + 32 * j;
+    score[j] = e < experts ? logits[size_t(row) * experts + e] : 0;
+    if (e >= experts) taken |= 1u << j;
+  }
   float picked[16];
   int picked_ids[16];
   for (int k = 0; k < top_k; k++) {
-    int best = -1;
-    for (int e = 0; e < experts; e++)
-      if (best < 0 || scores[e] > scores[best]) best = e;
-    picked[k] = scores[best], picked_ids[k] = best;
-    scores[best] = -INFINITY;
+    float best = -INFINITY;
+    int best_e = INT_MAX;
+    for (int j = 0; j < 8; j++)
+      if (!(taken >> j & 1) && (best_e == INT_MAX || score[j] > best)) best = score[j], best_e = lane + 32 * j;
+    const float top = simd_max(best_e == INT_MAX ? -INFINITY : best);
+    const int id = simd_min(best_e != INT_MAX && best == top ? best_e : INT_MAX);
+    if (id % 32 == int(lane)) taken |= 1u << (id / 32);
+    picked[k] = top, picked_ids[k] = id;
   }
+  if (lane != 0) return;
   float total = 0;
   for (int k = 0; k < top_k; k++) total += exp(picked[k] - picked[0]);
   for (int k = 0; k < top_k; k++) {

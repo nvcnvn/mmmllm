@@ -92,7 +92,7 @@ struct GpuOpsTest {
     void bench_multiply(const std::string& name, const QuantizedWeights& weights, int rows, bool decode);
     void bench_norms(int rows);
     void bench_attention(int rows, bool decode);
-    double time_decode_step(double& wall_seconds);
+    double time_decode_step(double& wall_seconds, int skip = -1);
     void bench_whole_decode_step(int requests, double mlx_baseline);
     void bench_verify_step(int tokens);
     void bench_draft_step(int rows);
@@ -221,13 +221,17 @@ void GpuOpsTest::bench_attention(int rows, bool decode) {
 }
 
 // One whole decode step in one command buffer: returns its GPU seconds, sets wall_seconds (encode + commit + wait)
-double GpuOpsTest::time_decode_step(double& wall_seconds) {
-    const int layers = model.n_layers();
+// skip >= 0: without the program's steps of that Op (what they cost; the outputs are garbage), -2: without
+// pick_next_tokens
+double GpuOpsTest::time_decode_step(double& wall_seconds, int skip) {
+    mllm::Program program = mllm::program_of(model);
+    for (auto& segment : program.segments)
+        std::erase_if(segment, [&](const mllm::Step& step) { return (int)step.op == skip; });
     @autoreleasepool {
         const auto wall_start = SteadyClock::now();
         const double gpu_time = encode_and_wait(queue, ws, [&] {
-            mllm::encode_segments(ops, ws, mllm::program_of(model), 0, layers + 1);
-            ops.pick_next_tokens(ws);
+            mllm::encode_segments(ops, ws, program, 0, (int)program.segments.size());
+            if (skip != -2) ops.pick_next_tokens(ws);
         }, true);
         wall_seconds = seconds(SteadyClock::now() - wall_start);
         return gpu_time;
@@ -267,6 +271,31 @@ void GpuOpsTest::bench_whole_decode_step(int requests, double mlx_baseline) {
            dispatches_per_step, step_time * 1e3, requests / step_time, wall_time * 1e3, requests / wall_time);
     if (mlx_baseline) printf(" vs mlx-lm %5.1f: %.2fx", mlx_baseline, requests / wall_time / mlx_baseline);
     printf("; GPU sampling (temp 0.7, top_p 0.9) %.3f ms/step\n", sampling_time * 1e3);
+    if (requests != 1) return;
+    // what each step kind costs: the step without it (median of 5), its dispatches. B = 1 only: skipping a step
+    // changes the routing and with it which experts a batch reads; even here ~0.5 ms is noise
+    static const char* names[] = {"embed", "full_attention_inputs", "linear_attention_inputs", "attention_output",
+                                  "dense_mlp", "final_norm", "embed_streams", "attention_hyper_mix", "mlp_hyper_mix",
+                                  "output_projection", "attention_inject", "mlp_inject", "route", "experts",
+                                  "mix_final_streams", "full_attention", "sparse_attention", "gated_delta", "ple"};
+    static_assert(std::size(names) == (size_t)mllm::Op::ple + 1);
+    std::map<int, int> count;
+    for (const auto& segment : mllm::program_of(model).segments)
+        for (const mllm::Step& step : segment) count[(int)step.op]++;
+    count[-2] = 1;
+    for (const auto& [op, steps] : count) {
+        std::vector<double> times;
+        const size_t before = ops.dispatch_count;
+        for (int trial = 0; trial < 6; trial++) {
+            double wall;
+            const double time = time_decode_step(wall, op);
+            if (trial) times.push_back(time);
+        }
+        std::sort(times.begin(), times.end());
+        const size_t dispatches = dispatches_per_step - (ops.dispatch_count - before) / 6;
+        printf("    %-26s x%-3d %4zu dispatches  %6.2f ms\n", op == -2 ? "lm_head + argmax" : names[op], steps, dispatches,
+               (step_time - times[2]) * 1e3);
+    }
 }
 
 // A speculative verify (docs/speculative.md): one request, `tokens` rows ending at key 512 through the prefill path,

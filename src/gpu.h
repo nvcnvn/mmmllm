@@ -243,7 +243,7 @@ private:
     id<MTLComputePipelineState> multiply_decode_rows[2][2];
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
-    id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_kernel,
+    id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_logits_kernel, route_top_k_kernel,
         expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel, tile_streams_kernel,
         indexer_inputs_kernel, indexer_blocks_kernel, indexer_select_kernel, sparse_attention_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
