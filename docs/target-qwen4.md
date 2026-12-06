@@ -203,13 +203,21 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
     - a cold 1024-token prefill would wait ~11 s on the tables, and a cold decode step ~11 ms;
     - read the rows in parallel or prefetch them (queue depth), or keep the tables on the internal SSD;
     - measure the hit rate once real chats run.
-- [ ] **PLE layer (GPU part):**
+- [x] **PLE layer (GPU part):**
   - `key_proj` / `value_proj`;
   - the grouped `norm_key` / `norm_query`;
   - the gate: `sign(g)·√max(|g|, 1e-6)`, then a sigmoid;
   - a depthwise conv (k = 4, dilation 3) over its 9-row state, then SiLU, then the add.
 
   **Check:** layer 1's `PLELayer` output and conv state, after one chunk, after 2 chunks, and per decode step.
+
+  **Done:** `GpuOps::ple(i)`, reading `ws.ngram_embedding` (written by the CPU):
+  - `key_proj` / `value_proj`;
+  - `normalize_streams`, the `hyper_norm` kernel, for `norm_key` / `norm_query` / `norm_conv`;
+  - `ple_gate`;
+  - `ple_conv_4_3`: dilation 3, a 9-row window in the state slot, then `residual +=`.
+
+  `test_qwen4 ple` (A and B): outputs ≥ 0.999993, conv window ≥ 0.999997.
 
 ## 4. Layer and stack (GPU)
 - [ ] Qwen4's program in `program.mm` (docs/models.md has the sketch):

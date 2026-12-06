@@ -185,6 +185,8 @@ void GpuOps::load_kernels() {
     hyper_mix_kernel = pipeline(@"hyper_mix");
     hyper_inject_kernel = pipeline(@"hyper_inject");
     route_kernel = pipeline(@"route");
+    ple_gate_kernel = pipeline(@"ple_gate");
+    ple_conv_kernel = pipeline(@"ple_conv_4_3");
     expert_qmv_kernel = pipeline(@"expert_qmv");
     gather_qmm_kernel = pipeline(@"gather_qmm_rhs", {{201, true}, {202, true}});  // align_N, align_K (checked at load)
     sort_pairs_kernel = pipeline(@"sort_pairs");
@@ -241,6 +243,13 @@ GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& pref
     } else {
         layer.attention_hyper = hyper_connection(weights, prefix + "attn_hyper_connection.");
         layer.mlp_hyper = hyper_connection(weights, prefix + "mlp_hyper_connection.");
+    }
+    if (has("ple.conv1d.weight")) {  // Qwen4's n-gram layer (its tables stay on the CPU: ngram.h)
+        layer.ple = {weights_at("ple.key_proj"), weights_at("ple.value_proj"), tensor_at("ple.norm_key.weight"),
+                     tensor_at("ple.norm_query.weight"), tensor_at("ple.norm_conv.weight"), tensor_at("ple.conv1d.weight")};
+        if (spec.ple_conv_kernel != 4 || spec.ngram_size != 3 || layer.ple.value.out_size != spec.hidden ||
+            layer.ple.key.out_size != spec.hyper_streams * spec.hidden)
+            throw std::runtime_error(prefix + "ple: kernels instantiated for conv kernel 4, dilation (ngram_size) 3");
     }
     if (has("mlp.gate_proj.weight")) {  // a dense feed-forward
         layer.feed_forward_gate = weights_at("mlp.gate_proj");
@@ -324,6 +333,13 @@ Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
         ws.hyper_low = mem.buffer(row_bytes * spec.hyper_lowrank);
         ws.attention_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
         ws.mlp_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
+    }
+    if (!spec.ple_layers.empty()) {
+        const size_t streams_bytes = row_bytes * spec.hyper_streams * spec.hidden;
+        ws.ngram_embedding = mem.buffer(row_bytes * spec.ple_embed_dim);
+        ws.ple_key = mem.buffer(streams_bytes), ws.ple_query = mem.buffer(streams_bytes);
+        ws.ple_gated = mem.buffer(streams_bytes), ws.ple_normed = mem.buffer(streams_bytes);
+        ws.ple_out = mem.buffer(streams_bytes), ws.ple_value = mem.buffer(row_bytes * spec.hidden);
     }
     if (spec.experts) {
         ws.router_logits = mem.buffer((size_t)ws.max_rows * spec.experts * sizeof(float));
@@ -559,10 +575,7 @@ void GpuOps::final_norm(Workspace& ws) {
 // GatedResidual: ws.residual's streams -> normalized (the block's input, [rows, hidden]) and the block's inject
 void GpuOps::mix_streams(const HyperConnection& hyper, Buf mixed, Buf inject, Workspace& ws, int rows) {
     const int streams = spec.hyper_streams, width = spec.hidden, lowrank = spec.hyper_lowrank;
-    [encoder setComputePipelineState:hyper_norm_kernel];
-    set_buffer(encoder, {ws.residual}, 0), set_buffer(encoder, hyper.norm, 1), set_buffer(encoder, {ws.hyper_normed}, 2);
-    set_value(encoder, width, 3), set_value(encoder, 1e-6f, 4);
-    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(streams, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    normalize_streams(hyper.norm, {ws.residual}, {ws.hyper_normed}, rows);
     multiply_weights(hyper.down, {ws.hyper_normed}, {ws.hyper_down}, rows);
     [encoder setComputePipelineState:hyper_gates_kernel];
     set_buffer(encoder, {ws.hyper_down}, 0), set_buffer(encoder, {ws.hyper_low}, 1), set_buffer(encoder, inject, 2);
@@ -574,6 +587,39 @@ void GpuOps::mix_streams(const HyperConnection& hyper, Buf mixed, Buf inject, Wo
     set_buffer(encoder, {ws.hyper_up}, 0), set_buffer(encoder, {ws.hyper_normed}, 1), set_buffer(encoder, mixed, 2);
     set_value(encoder, streams, 3);
     before_dispatch(), [encoder dispatchThreads:MTLSizeMake(width, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// RMSNorm per hidden-wide stream (no weight) then * weight [streams * hidden]; output may be input
+void GpuOps::normalize_streams(Buf weight, Buf input, Buf output, int rows) {
+    [encoder setComputePipelineState:hyper_norm_kernel];
+    set_buffer(encoder, input, 0), set_buffer(encoder, weight, 1), set_buffer(encoder, output, 2);
+    set_value(encoder, spec.hidden, 3), set_value(encoder, 1e-6f, 4);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(spec.hyper_streams, rows, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// PLELayer: ngram_embedding (the CPU's rows) and the residual streams -> residual += gated + silu(short conv)
+void GpuOps::ple(int i, Workspace& ws) {
+    const int rows = rows_of(ws), streams = spec.hyper_streams, width = spec.hidden;
+    const Ple& ple = layers.at(i).ple;
+    assert(ple.conv.buffer && "not an n-gram layer");
+    multiply_weights(ple.key, {ws.ngram_embedding}, {ws.ple_key}, rows);
+    normalize_streams(ple.norm_key, {ws.ple_key}, {ws.ple_key}, rows);
+    multiply_weights(ple.value, {ws.ngram_embedding}, {ws.ple_value}, rows);
+    normalize_streams(ple.norm_query, {ws.residual}, {ws.ple_query}, rows);
+    [encoder setComputePipelineState:ple_gate_kernel];
+    set_buffer(encoder, {ws.ple_key}, 0), set_buffer(encoder, {ws.ple_query}, 1), set_buffer(encoder, {ws.ple_value}, 2);
+    set_buffer(encoder, {ws.ple_gated}, 3), set_value(encoder, width, 4);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(streams, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    normalize_streams(ple.norm_conv, {ws.ple_gated}, {ws.ple_normed}, rows);
+    [encoder setComputePipelineState:ple_conv_kernel];
+    set_buffer(encoder, {ws.ple_normed}, 0), set_buffer(encoder, {ws.ple_gated}, 1), set_buffer(encoder, ple.conv, 2);
+    set_buffer(encoder, {mem.arena_buffer}, 3), set_buffer(encoder, {ws.step_table}, 4);
+    set_value(encoder, (uint64_t)mem.arena.unit_bytes, 5), set_value(encoder, (int)mem.state_units, 6);
+    set_value(encoder, (uint64_t)mem.ple_state_offset(i), 7), set_value(encoder, ws.tokens_per_request, 8);
+    set_buffer(encoder, {ws.ple_out}, 9), set_buffer(encoder, {ws.residual}, 10);
+    before_dispatch(), [encoder dispatchThreads:MTLSizeMake(streams * width, ws.request_count, 1)
+                           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 void GpuOps::hyper_mix(int i, bool mlp, Workspace& ws) {

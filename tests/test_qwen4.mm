@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -83,12 +83,12 @@ struct Qwen4Test {
         for (size_t i = 0; i < values.size(); i++) ((uint16_t*)buffer.contents)[i] = to_bf16(values[i]);
     }
 
-    // Replays scenario A (600 tokens, then 3 decode steps) and B (2 chunks of 300) through one layer's attention
-    // block: normalized = the block's input -> inputs, the arena step, the output projection. After each call:
-    // the output, and check_state(file, call prefix, pos + n) for the arena.
-    void replay(int layer, const std::string& input_key,
+    // Replays scenario A (600 tokens, then 3 decode steps) and B (2 chunks of 300) through one module of `layer`:
+    // per call, each (reference key, buffer) of inputs loaded, encode(), then `output` against output_key (width
+    // per row), and check_state(file, call prefix, pos + n) for the arena.
+    void replay(int layer, const std::vector<std::pair<std::string, id<MTLBuffer>>>& inputs,
+                const std::function<void()>& encode, id<MTLBuffer> output, const std::string& output_key, int width,
                 const std::function<void(const mllm::Safetensors&, const std::string&, int)>& check_state) {
-        const bool linear = model.kinds[layer] == "linear";
         for (const std::string name : {"A", "B"}) {
             const mllm::Safetensors& file = scenario(name);
             clear_arena();
@@ -100,16 +100,12 @@ struct Qwen4Test {
                 const mllm::Safetensors& io = from_a ? scenario("A") : file;
                 const int n = name == "B" ? 300 : call ? 1 : 600;
                 set_table(pos, n);
-                put_rows(io, at + input_key, ws.normalized, n);
-                run([&] {
-                    if (linear) ops.linear_attention_inputs(layer, ws), ops.gated_delta(layer, ws);
-                    else ops.full_attention_inputs(layer, ws), ops.full_attention(layer, ws);
-                    ops.output_projection(layer, ws);
-                });
+                for (const auto& [key, buffer] : inputs) put_rows(io, at + key, buffer, n);
+                run(encode);
                 const std::string what = name + " call " + std::to_string(call) + " (" + std::to_string(n) + " tokens)";
-                std::vector<float> want_output = all(io, at + "attn_out");
-                want_output.resize((size_t)n * model.hidden);
-                check("output, " + what, bf16_values(ws.projected, (size_t)n * model.hidden), want_output);
+                std::vector<float> want_output = all(io, at + output_key);
+                want_output.resize((size_t)n * width);
+                check("output, " + what, bf16_values(output, (size_t)n * width), want_output);
                 check_state(file, at, pos + n);
                 pos += n;
             }
@@ -119,7 +115,9 @@ struct Qwen4Test {
     // Gated DeltaNet of layer 0: output, conv state (bf16) and recurrent state (fp32) after every call
     void gdn() {
         const size_t offset = memory.state_offset(0), conv_count = (size_t)(model.conv_kernel - 1) * model.conv_dim();
-        replay(0, "attn_hc/mixed", [&](const mllm::Safetensors& file, const std::string& at, int) {
+        replay(0, {{"attn_hc/mixed", ws.normalized}}, [&] {
+            ops.linear_attention_inputs(0, ws), ops.gated_delta(0, ws), ops.output_projection(0, ws);
+        }, ws.projected, "attn_out", model.hidden, [&](const mllm::Safetensors& file, const std::string& at, int) {
             std::vector<float> conv(conv_count);
             for (size_t i = 0; i < conv_count; i++) conv[i] = from_bf16(((const uint16_t*)arena(0, offset))[i]);
             check("  conv state", conv, all(file, at + "state/conv"));
@@ -132,7 +130,9 @@ struct Qwen4Test {
     // Full attention of layer 3 below indexer_budget (plain causal): output and the K/V pages of every position
     void attention() {
         const int heads = model.key_value_heads, head_dim = model.head_dim;
-        replay(3, "attn_in", [&](const mllm::Safetensors& file, const std::string& at, int context) {
+        replay(3, {{"attn_in", ws.normalized}}, [&] {
+            ops.full_attention_inputs(3, ws), ops.full_attention(3, ws), ops.output_projection(3, ws);
+        }, ws.projected, "attn_out", model.hidden, [&](const mllm::Safetensors& file, const std::string& at, int context) {
             for (int kv = 0; kv < 2; kv++) {
                 std::vector<float> got;  // [heads, context, head_dim], as the reference's
                 for (int h = 0; h < heads; h++)
@@ -144,8 +144,6 @@ struct Qwen4Test {
             }
         });
     }
-
-    // GatedResidual of both connections
 
     // The first `rows` rows of reference tensor `key` (F32 [1, T, width]) as floats
     std::vector<float> want(const std::string& key, int rows) {
@@ -259,6 +257,18 @@ struct Qwen4Test {
             }
     }
 
+    // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
+    void ple() {
+        const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
+        const size_t offset = memory.ple_state_offset(layer), rows = memory.ple_conv_bytes / ELEM / width;
+        replay(layer, {{"ngram_emb", ws.ngram_embedding}, {"h_in", ws.residual}}, [&] { ops.ple(layer, ws); }, ws.ple_out,
+               "ple_out", width, [&](const mllm::Safetensors& file, const std::string& at, int) {
+                   std::vector<float> window(rows * width);
+                   for (size_t i = 0; i < window.size(); i++) window[i] = from_bf16(((const uint16_t*)arena(0, offset))[i]);
+                   check("  conv window", window, all(file, at + "state/ple_conv"));
+               });
+    }
+
     // GatedResidual of both connections (layers 0, 3) and the mixer; _inject after attention
     void hyper() {
         const int streams = model.hyper_streams, hidden = model.hidden;
@@ -312,7 +322,8 @@ int main(int argc, char** argv) {
     const std::map<std::string, void (Qwen4Test::*)()> modules{{"hyper", &Qwen4Test::hyper}, {"router", &Qwen4Test::router},
                                                                     {"experts", &Qwen4Test::experts},
                                                                     {"gdn", &Qwen4Test::gdn},
-                                                                    {"attention", &Qwen4Test::attention}};
+                                                                    {"attention", &Qwen4Test::attention},
+                                                                    {"ple", &Qwen4Test::ple}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

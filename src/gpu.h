@@ -60,6 +60,10 @@ public:
     void hyper_mix(int i, bool mlp, Workspace& ws);
     void hyper_inject(bool mlp, Workspace& ws);
     void mix_final_streams(Workspace& ws);
+    // Qwen4's n-gram layer (PLELayer), ws.ngram_embedding [rows, ple_embed_dim] filled by the CPU (ngram.h):
+    // residual += gated + silu(short conv), its conv window in the row's state span (Memory::ple_state_offset);
+    // ws.ple_out keeps the added value
+    void ple(int i, Workspace& ws);
     // Mixture of experts. route: normalized -> router_logits (fp32), expert_ids / expert_weights [rows, top-k]: the
     // top experts by logit, descending, and the softmax over their logits.
     void route(int i, Workspace& ws);
@@ -143,6 +147,11 @@ private:
     };
     HyperConnection hyper_connection(const Weights& weights, const std::string& prefix);
     void mix_streams(const HyperConnection& hyper, Buf mixed, Buf inject, Workspace& ws, int rows);
+    void normalize_streams(Buf weight, Buf input, Buf output, int rows);
+    struct Ple {
+        QuantizedWeights key, value;               // key_proj, value_proj
+        Buf norm_key, norm_query, norm_conv, conv;  // conv1d [streams * hidden, kernel]
+    };
     void multiply_experts(const QuantizedWeights& weights, Buf input, Buf output, Workspace& ws, int pairs, bool sorted,
                           int pairs_per_input);
     HyperConnection mixer;
@@ -150,6 +159,7 @@ private:
     struct Layer {
         bool is_linear;
         HyperConnection attention_hyper, mlp_hyper;  // Qwen4 (no attention_norm / feed_forward_norm)
+        Ple ple;                                     // Qwen4's n-gram layer only (conv.buffer set)
         Buf router;                                  // mixture of experts: mlp.gate, bf16 [experts, hidden]
         QuantizedWeights experts_gate, experts_up, experts_down;  // one expert's shape; spec.experts back to back
         QuantizedWeights shared_gate, shared_up, shared_down, shared_expert_gate;
@@ -227,7 +237,7 @@ private:
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
     id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_kernel,
-        expert_qmv_kernel, gather_qmm_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
+        expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
     id<MTLComputePipelineState> rotate_positions_kernel, write_keys_values_kernel, attention_short_context,
         attention_long_context_blocks[2], attention_long_context_combine, sigmoid_gate_kernel;

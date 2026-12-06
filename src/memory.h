@@ -116,6 +116,9 @@ struct Workspace {
     // expert_position [pairs] int32 (the sort); shared_out [rows, hidden], shared_scale [rows] (the shared expert's)
     id<MTLBuffer> expert_rows, expert_gate, expert_up, expert_out, expert_offsets, expert_order, expert_position;
     id<MTLBuffer> shared_out, shared_scale;
+    // The n-gram layer: ngram_embedding [rows, ple_embed_dim] (the CPU writes it); ple_key / ple_query / ple_gated /
+    // ple_normed / ple_out [rows, streams * hidden], ple_value [rows, hidden]
+    id<MTLBuffer> ngram_embedding, ple_key, ple_query, ple_gated, ple_normed, ple_out, ple_value;
 };
 
 // Per-step uint32 unit lists the GPU reads, 2 copies by step parity (memory-design "Step tables").
