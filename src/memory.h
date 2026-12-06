@@ -146,6 +146,11 @@ public:
     // key_or_value 0 = key, 1 = value. State: a slot list concatenated into one span; per linear layer conv then delta.
     size_t kv_offset(int full_layer, int key_or_value, int head, int token) const;
     size_t state_offset(int layer) const;
+    // Qwen4. Within a unit, after all K/V: the QSA indexer's keys [full_layer, block_key, token, indexer_head_dim];
+    // block_key 0 = the raw key, 1 = the block key (stored at a block's last row). Within a state slot, after every
+    // linear layer's: an n-gram layer's short-conv window [ple_conv_bytes], then its last ngram_size - 1 tokens (int32).
+    size_t indexer_offset(int full_layer, int block_key, int token) const;
+    size_t ple_state_offset(int layer) const;
 
     Workspace workspace(int chunk, int max_batch);
     // max_context bounds a row's pages (default: only the arena does)
@@ -169,7 +174,7 @@ public:
     int page_tokens;  // tokens per page
     Arena arena;
     id<MTLBuffer> arena_buffer;  // n_units * unit_bytes, shared, untracked, pre-touched, in the residency set
-    size_t conv_bytes, delta_bytes;
+    size_t conv_bytes, delta_bytes, ple_conv_bytes;
     uint32_t state_units;
     int allocations = 0;
     size_t allocated = 0;  // bytes of every allocation above (the arena included)
@@ -178,6 +183,7 @@ public:
 
 private:
     std::vector<size_t> state_offsets;  // per layer; linear layers only (SIZE_MAX for the others)
+    std::vector<size_t> ple_offsets;    // per layer; n-gram layers only
     bool frozen = false;
 };
 

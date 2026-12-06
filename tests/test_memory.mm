@@ -257,6 +257,33 @@ static void check_two_row_table(mllm::StepTables& tables) {
     }));
 }
 
+// Qwen4 (docs/target-qwen4.md items 2.1, 2.2), when downloaded: the indexer keys follow all K/V inside a unit, the
+// n-gram layer's state follows every linear layer's inside a state slot, nothing overlaps, sizes by hand.
+static void check_qwen4_layout(id<MTLDevice> device) {
+    mllm::ModelSpec q;
+    try {
+        q = mllm::spec::load("mlx-community/Qwen4-35B-A3B-4bit");
+    } catch (const std::runtime_error& error) {
+        printf("qwen4 layout skipped: %s\n", error.what());
+        return;
+    }
+    const size_t kv = 10 * 2 * 2 * 32 * 256 * ELEM, indexer = 10 * 2 * 32 * 128 * ELEM;  // 10 full layers
+    assert(mllm::Memory::unit_of(q) == kv + indexer && (kv + indexer) % 16384 == 0);
+    const size_t linear = 3 * 8192 * ELEM + 32 * 128 * 128 * 4, ple = 9 * 4 * 2048 * ELEM + 16;  // 30 linear, 1 n-gram
+    assert(mllm::Memory::state_units_of(q) == (30 * linear + ple + kv + indexer - 1) / (kv + indexer));
+    mllm::Memory memory(q, device, 200 * mllm::Memory::unit_of(q));
+    const size_t unit = memory.arena.unit_bytes, head_bytes = 256 * ELEM, key_bytes = 128 * ELEM;
+    assert(memory.kv_offset(9, 1, 1, 31) + head_bytes == memory.indexer_offset(0, 0, 0));
+    for (int layer = 0; layer < 10; layer++)
+        for (int block_key = 0; block_key < 2; block_key++)
+            assert(memory.indexer_offset(layer, block_key, 0) == kv + (layer * 2 + block_key) * 32 * key_bytes);
+    assert(memory.indexer_offset(9, 1, 31) + key_bytes == kv + indexer && kv + indexer <= unit);
+    const size_t last_linear = memory.state_offset(39 - 1);  // layer 38 is the last linear one (39 is full)
+    assert(memory.ple_state_offset(1) == last_linear + linear && memory.ple_conv_bytes == 9 * 4 * 2048 * ELEM);
+    assert(memory.ple_state_offset(1) + ple <= memory.state_units * unit);
+    printf("qwen4 layout ok: unit %zu KiB, state slot %u units\n", unit / 1024, memory.state_units);
+}
+
 int main() {
     mllm::ModelSpec model = mllm::spec::load(golden::MODEL);
     std::string golden_dir = golden::dir(model);
@@ -288,6 +315,7 @@ int main() {
     assert(dies_of_assert([&] { memory.buffer(16); }));        // allocation after startup
     assert(dies_of_assert([&] { tables.begin(10, 7); }));      // 2 steps ahead: step 9 may still read copy 0
     assert(!dies_of_assert([&] { tables.begin(10, 8); }));
+    check_qwen4_layout(device);
     printf("layout = memory.py; %d K/V pages + %u state units read back through the GPU; %d buffers, none after "
            "startup\nPASS\n",
            layout_test.full_layer_count * 2 * layout_test.key_value_heads * (int)layout_test.page_count,

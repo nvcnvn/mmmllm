@@ -103,8 +103,12 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   - `test_weights`, checked against `py/dump_qwen4_ref.py`'s `weights.json`: 2223 tensors, 19.7 GB, the 48 n-gram tensors left out, and the sampled hashes equal after GPU read-back. The first run writes the cache in 2 minutes.
 
 ## 2. Memory and budget
-- [ ] KV unit: each full layer holds K/V (2 heads × 256) plus the indexer's raw key and block key (128 + 128 per token). That's ~25 KB per token over 10 layers. **Check:** `test_memory`: `kv_offset` and the new `indexer_offset` ranges are disjoint and fit inside the unit. A write followed by a read through the offsets round-trips. The Qwen3.5 offsets stay byte-identical.
-- [ ] State slot: conv + delta for each linear layer, as today. The n-gram layer adds its short-conv state ((k−1)·dilation = 9 rows × 8192 bf16) and the last 2 tokens. **Check:** `state_units_of` matches a hand count, and `test_memory_fuzz` passes; mirror the Sim if admit/snapshot changes.
+- [x] KV unit: each full layer holds K/V (2 heads × 256) plus the indexer's raw key and block key (128 + 128 per token). That's ~25 KB per token over 10 layers. **Check:** `test_memory`: `kv_offset` and the new `indexer_offset` ranges are disjoint and fit inside the unit. A write followed by a read through the offsets round-trips. The Qwen3.5 offsets stay byte-identical.
+
+  **Done:** `Memory::indexer_offset(full_layer, block_key, token)` follows all K/V. The unit is 800 KiB for 32 tokens (25 KiB/token). `test_memory`'s Qwen4 check: sizes by hand, no overlap, and the Qwen3.5 golden layout unchanged.
+- [x] State slot: conv + delta for each linear layer, as today. The n-gram layer adds its short-conv state ((k−1)·dilation = 9 rows × 8192 bf16) and the last 2 tokens. **Check:** `state_units_of` matches a hand count, and `test_memory_fuzz` passes; mirror the Sim if admit/snapshot changes.
+
+  **Done:** `Memory::ple_state_offset(layer)` follows every linear layer's state; `ple_conv_bytes` is 147 KiB. The slot is 79 units (63 MB, nearly all of it the 30 recurrent states). `test_memory_fuzz` passes unchanged, because the Sim sees only unit counts.
 - [ ] Workspace for chunk 1024 × max batch:
   - the streams, 4 × hidden wide;
   - the MoE buffers: router logits (fp32), top-8 ids and weights, per-expert row lists, expert outputs;
@@ -112,7 +116,11 @@ What we add over mlx-lm, and why this port exists: **prefill split between the A
   - the n-gram rows (filled by the CPU) and the PLE buffers.
 
   **Check:** with the Qwen4 spec, nothing allocates after `freeze()` (the existing assert), and the test prints the workspace size.
+
+  *Moved to group 4.* The buffers are added with the kernels that use them (group 3), and the no-allocation check runs once the Qwen4 path allocates (item 4.1).
 - [ ] Budget: `src/budget.h` counts the GPU weights (~19 GB), the ANE's compiled weights (~3.6 GB when ANE prefill is on), and ~25 KB of KV per token. The n-gram tables are file-backed and stay out of the budget. **Check:** `test_budget`: a 64 GB machine gets the expected `max_ctx`, and a 24 GB machine refuses with a message that names the model size.
+
+  *Moved to group 4.* `workspace_estimate` mirrors the workspace buffers by hand, so it waits for item 2.3. The weights side already works: the engine's weights bytes are the cache's tensors, 19.7 GB, without the n-gram tables.
 
 ## 3. GPU kernels and `GpuOps`, one module at a time
 Each check runs the module alone on the dumped input (item 0.3) with the real layer weights. It compares against the fp32 output and needs cos ≥ 0.9999. Where the module is a matmul, it prints the time next to `tools/roofline.py`'s bound. The checks live in `tests/test_qwen4.mm`, one `run_<module>()` per item, each runnable alone through `argv[1]`.

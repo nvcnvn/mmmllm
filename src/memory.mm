@@ -252,20 +252,35 @@ void StepTables::write(id<MTLBuffer> table, const std::vector<Row>& rows) const 
 }
 
 // memory.py: a unit is one KV page (page_tokens tokens) of every full layer, rounded up to the OS page. With an MTP
-// head its layer is one more full layer, after the model's (full_layer = full_layers().size()).
+// head its layer is one more full layer, after the model's (full_layer = full_layers().size()). Qwen4: then the QSA
+// indexer's keys of every full layer (indexer_offset).
+static size_t kv_bytes(const ModelSpec& model, int page_tokens) {
+    return (model.full_layers().size() + model.mtp) * 2 * model.key_value_heads * page_tokens * model.head_dim * ELEM;
+}
+static size_t indexer_bytes(const ModelSpec& model, int page_tokens) {
+    return model.full_layers().size() * 2 * page_tokens * model.indexer_head_dim * ELEM;
+}
 size_t Memory::unit_of(const ModelSpec& model, int page_tokens) {
-    size_t kv = (model.full_layers().size() + model.mtp) * 2 * model.key_value_heads * page_tokens * model.head_dim * ELEM;
-    return (kv + PAGE - 1) / PAGE * PAGE;
+    return (kv_bytes(model, page_tokens) + indexer_bytes(model, page_tokens) + PAGE - 1) / PAGE * PAGE;
 }
 
 static size_t state_layer_bytes(const ModelSpec& model) {  // conv then delta, per linear layer
     return (model.conv_kernel - 1) * model.conv_dim() * ELEM +
            (size_t)model.linear_value_heads * model.linear_value_dim * model.linear_key_dim * 4;
 }
+// Qwen4's n-gram layer: its short-conv window ((kernel - 1) * dilation rows of the hyper_streams * hidden streams),
+// then its last ngram_size - 1 tokens (int32, padded to 16 bytes)
+static size_t ple_conv_rows(const ModelSpec& model) { return (size_t)(model.ple_conv_kernel - 1) * model.ngram_size; }
+static size_t ple_state_bytes(const ModelSpec& model) {
+    return ple_conv_rows(model) * model.hyper_streams * model.hidden * ELEM + 16;
+}
+static size_t state_slot_bytes(const ModelSpec& model) {
+    return state_layer_bytes(model) * model.linear_layers().size() + ple_state_bytes(model) * model.ple_layers.size();
+}
 
 uint32_t Memory::state_units_of(const ModelSpec& model, int page_tokens) {
     const size_t unit = unit_of(model, page_tokens);
-    return (uint32_t)((state_layer_bytes(model) * model.linear_layers().size() + unit - 1) / unit);
+    return (uint32_t)((state_slot_bytes(model) + unit - 1) / unit);
 }
 
 Memory::Memory(const ModelSpec& spec, id<MTLDevice> device, size_t arena_bytes, int page_tokens)
@@ -279,6 +294,10 @@ Memory::Memory(const ModelSpec& spec, id<MTLDevice> device, size_t arena_bytes, 
     state_units = state_units_of(spec, page_tokens);
     state_offsets.assign(spec.n_layers(), SIZE_MAX);
     for (size_t j = 0; j < linear_layers.size(); j++) state_offsets[linear_layers[j]] = j * bytes_per_layer;
+    ple_conv_bytes = ple_conv_rows(spec) * spec.hyper_streams * spec.hidden * ELEM;
+    ple_offsets.assign(spec.n_layers(), SIZE_MAX);
+    for (size_t j = 0; j < spec.ple_layers.size(); j++)
+        ple_offsets[spec.ple_layers[j]] = linear_layers.size() * bytes_per_layer + j * ple_state_bytes(spec);
 
     arena_buffer = buffer((size_t)arena.n_units * arena.unit_bytes,
                           MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
@@ -294,6 +313,17 @@ Memory::Memory(const ModelSpec& spec, id<MTLDevice> device, size_t arena_bytes, 
 size_t Memory::kv_offset(int full_layer, int key_or_value, int head, int token) const {
     return ((((size_t)full_layer * 2 + key_or_value) * spec.key_value_heads + head) * page_tokens + token) *
            spec.head_dim * ELEM;
+}
+
+size_t Memory::indexer_offset(int full_layer, int block_key, int token) const {
+    assert(spec.indexer_head_dim && full_layer < (int)spec.full_layers().size());
+    return kv_bytes(spec, page_tokens) + (((size_t)full_layer * 2 + block_key) * page_tokens + token) *
+                                             spec.indexer_head_dim * ELEM;
+}
+
+size_t Memory::ple_state_offset(int layer) const {
+    assert(ple_offsets[layer] != SIZE_MAX && "not an n-gram layer");
+    return ple_offsets[layer];
 }
 
 size_t Memory::state_offset(int layer) const {
