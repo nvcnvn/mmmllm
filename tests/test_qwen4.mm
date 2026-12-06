@@ -1,13 +1,14 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, lanes, cache, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer, stack, lanes, cache, batch, long_context, workspace); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 
 #include "ngram.h"
 #include "program.h"
@@ -47,13 +48,17 @@ struct Qwen4Test {
     mllm::Safetensors reference;  // scenario A: 600 prompt tokens, then 3 decode steps
     std::map<std::string, std::unique_ptr<mllm::Safetensors>> scenarios;  // A, B (2 chunks of 300), on first use
     mllm::StepTables tables;
+    // 1024-row chunks up to 16k of context (long_context), allocated before any module freezes the memory
+    mllm::Workspace long_ws;
+    mllm::StepTables long_tables;
     uint64_t step = 0;
     bool ok = true;
 
     Qwen4Test(const mllm::ModelSpec& spec, id<MTLDevice> gpu, const std::string& dumps)
-        : model(spec), device(gpu), weights(spec.path, gpu), memory(spec, gpu, 256 * mllm::Memory::unit_of(spec)),
+        : model(spec), device(gpu), weights(spec.path, gpu), memory(spec, gpu, 640 * mllm::Memory::unit_of(spec)),
           ops(memory, weights), ws(ops.workspace(600, 8, 4096)), queue([gpu newCommandQueue]),
-          reference(dumps + "/A.safetensors"), tables(memory.step_tables(8, 4096)), dumps(dumps) {}
+          reference(dumps + "/A.safetensors"), tables(memory.step_tables(8, 4096)),
+          long_ws(ops.workspace(1024, 1, 16384)), long_tables(memory.step_tables(1, 16384)), dumps(dumps) {}
     std::string dumps;
 
     // The arena: one request, its state slot in units 0 .. state_units - 1, its pages in the units after
@@ -85,6 +90,23 @@ struct Qwen4Test {
         std::vector<float> values = all(file, key);
         values.resize((size_t)rows * file.at(key).shape.back());
         for (size_t i = 0; i < values.size(); i++) ((uint16_t*)buffer.contents)[i] = to_bf16(values[i]);
+    }
+
+    // Rows first .. first + n - 1 of F32 tensor `key` ([1, T, width])
+    static std::vector<float> rows_of(const mllm::Safetensors& file, const std::string& key, int first, int n) {
+        const mllm::Tensor& t = file.at(key);
+        const size_t width = t.shape.back();
+        const float* data = (const float*)file.data(t) + first * width;
+        return std::vector<float>(data, data + n * width);
+    }
+    static void put_values(id<MTLBuffer> buffer, const std::vector<float>& values, size_t offset = 0) {
+        for (size_t i = 0; i < values.size(); i++) ((uint16_t*)buffer.contents)[offset + i] = to_bf16(values[i]);
+    }
+    // Where scenario `name` keeps position p: its prompt's rows are in call c0, then one row per decode call
+    std::pair<std::string, int> at_position(const std::string& name, int p) {
+        const int prompt = (int)scenario(name).at("c0/ids").shape[1];
+        if (p < prompt) return {"c0", p};
+        return {"c" + std::to_string(p - prompt + 1), 0};
     }
 
     // Replays scenario A (600 tokens, then 3 decode steps) and B (2 chunks of 300) through one module of `layer`:
@@ -194,9 +216,10 @@ struct Qwen4Test {
         const bool decode = rows <= 8;
         ws.request_count = decode ? rows : 1, ws.tokens_per_request = decode ? 1 : rows;
     }
-    void run(const std::function<void()>& encode) {
+    void run(const std::function<void()>& encode) { run(ws, encode); }
+    void run(mllm::Workspace& workspace, const std::function<void()>& encode) {
         @autoreleasepool {
-            mllm::encode_and_wait(queue, ws, encode);
+            mllm::encode_and_wait(queue, workspace, encode);
         }
     }
 
@@ -363,56 +386,89 @@ struct Qwen4Test {
         memory.freeze();
     }
 
-    // The lanes on layers 0-3 (the spec cut there): the prefill lane takes A's prompt but its last token, the decode
-    // lane that token and then 5 steps fed on the GPU, 2 in flight. Each step's n-gram embedding equals the CPU's for
-    // the token the step before chose (the listener's handoff), byte for byte.
+    // The lanes on layers 0-3 (the spec cut there): the prefill lane takes A's prompt but its last token (request 0)
+    // and A's first 299 tokens (request 1); the decode lane runs 6 steps, 2 in flight: request 0 from step 0, request
+    // 1 joining at step 2, each first with its prompt's last token (hashed at submit), then fed on the GPU (hashed by
+    // the listener), so steps 2 .. 5 mix both kinds. Each row's n-gram embedding equals the CPU's for the token its
+    // request was fed, byte for byte.
     void lanes() {
         mllm::ModelSpec cut = model;
         cut.kinds.resize(4);
-        mllm::Memory lane_memory(cut, device, (mllm::Memory::state_units_of(cut) + 32) * mllm::Memory::unit_of(cut));
+        const uint32_t state_units = mllm::Memory::state_units_of(cut);
+        mllm::Memory lane_memory(cut, device, (2 * state_units + 64) * mllm::Memory::unit_of(cut));
         mllm::GpuOps lane_ops(lane_memory, weights);
         mllm::PrefillLane prefill(lane_ops, lane_memory, 600, 4096);
         mllm::DecodeLane decode(lane_ops, lane_memory, 8, 4096);
         lane_memory.freeze();
-        std::vector<uint32_t> state, pages;
-        for (uint32_t u = 0; u < lane_memory.state_units; u++) state.push_back(u);
-        for (uint32_t p = 0; p < 32; p++) pages.push_back(lane_memory.state_units + p);
         const mllm::Tensor& ids = reference.at("c0/ids");
-        const std::vector<int> prompt((const int32_t*)reference.data(ids), (const int32_t*)reference.data(ids) + ids.shape[1]);
-        const int last = (int)prompt.size() - 1;
-        prefill.submit({0, std::vector<int>(prompt.begin(), prompt.end() - 1), 0, pages, state, prompt[last]});
-        while (prefill.busy()) prefill.wait_oldest(), prefill.poll();
-
+        const int32_t* a = (const int32_t*)reference.data(ids);
         const mllm::NGram ngram(model, 0);
-        std::vector<int32_t> history(model.ngram_size - 1, model.eos), rows(ngram.heads());
-        std::vector<int32_t> rows_all((size_t)last * ngram.heads());
-        ngram.rows(history, prompt.data(), last, rows_all.data());
-        std::vector<uint16_t> want(model.ple_embed_dim);
-        int token = prompt[last], matched = 0;
-        const int steps = 6;
-        uint64_t submitted = 0;  // steps 0, 1, ...: step 0 has the prompt's last token, the rest are fed
+        struct Request {
+            std::vector<int> prompt;
+            std::vector<uint32_t> state, pages;
+            int joins, token;            // its first step; the token its next step is fed
+            std::vector<int32_t> history;  // the CPU's n-gram history
+        };
+        std::vector<Request> requests{{std::vector<int>(a, a + ids.shape[1]), {}, {}, 0, 0, {}},
+                                      {std::vector<int>(a, a + 300), {}, {}, 2, 0, {}}};
+        for (size_t j = 0; j < requests.size(); j++) {
+            Request& r = requests[j];
+            for (uint32_t u = 0; u < state_units; u++) r.state.push_back(j * state_units + u);
+            for (uint32_t p = 0; p < 32; p++) r.pages.push_back(2 * state_units + j * 32 + p);
+            const int last = (int)r.prompt.size() - 1;
+            prefill.submit({(int)j, std::vector<int>(r.prompt.begin(), r.prompt.end() - 1), 0, r.pages, r.state, r.prompt[last]});
+            while (prefill.busy()) prefill.wait_oldest(), prefill.poll();
+            r.history.assign(model.ngram_size - 1, model.eos);
+            std::vector<int32_t> rows((size_t)last * ngram.heads());
+            ngram.rows(r.history, r.prompt.data(), last, rows.data());
+            r.token = r.prompt[last];
+        }
+        const int steps = 6, width = model.ple_embed_dim;
+        auto active = [&](int step) {  // the requests in a step, in row order
+            std::vector<int> in;
+            for (size_t j = 0; j < requests.size(); j++)
+                if (step >= requests[j].joins) in.push_back((int)j);
+            return in;
+        };
+        int submitted = 0, rows_checked = 0, matched = 0, fed_and_known = 0;
         auto submit = [&] {
-            const int step = (int)submitted++;
-            decode.submit({(uint64_t)step, {{0, step ? -1 : token, last + step, pages, state, {}, -1, {}}}});
+            const int step = submitted++;
+            mllm::DecodeWork work{(uint64_t)step, {}};
+            bool known = false, fed = false;
+            for (int j : active(step)) {
+                const Request& r = requests[j];
+                const bool first = step == r.joins;
+                known |= first, fed |= !first;
+                work.rows.push_back({j, first ? r.token : -1, (int)r.prompt.size() - 1 + step - r.joins, r.pages, r.state, {}, -1, {}});
+            }
+            fed_and_known += known && fed;
+            decode.submit(std::move(work));
         };
         submit(), submit();
-        for (uint64_t step = 0; step < steps; step++) {
+        std::vector<int32_t> rows(ngram.heads());
+        std::vector<uint16_t> want(width);
+        for (int step = 0; step < steps; step++) {
             std::vector<std::pair<int, int>> finished;
             for (int tries = 0; finished.empty() && tries < 60; tries++) decode.wait_oldest(), finished = decode.poll();
-            if (finished.size() != 1) {
-                printf("  step %llu never finished  FAIL\n", step);
+            const std::vector<int> in = active(step);
+            if (finished.size() != in.size()) {
+                printf("  step %d never finished  FAIL\n", step);
                 ok = false;
                 return;
             }
-            ngram.rows(history, &token, 1, rows.data());
-            ngram.embed(rows.data(), 1, want.data());
-            matched += !memcmp(decode.ngram_embedding(step), want.data(), want.size() * sizeof(uint16_t));
-            token = finished[0].second;  // what the next step was fed
+            for (size_t b = 0; b < in.size(); b++) {
+                Request& r = requests[in[b]];
+                ngram.rows(r.history, &r.token, 1, rows.data());
+                ngram.embed(rows.data(), 1, want.data());
+                matched += !memcmp(decode.ngram_embedding(step) + b * width, want.data(), width * sizeof(uint16_t));
+                rows_checked++;
+                r.token = finished[b].second;
+            }
             if (submitted < steps) submit();
         }
-        printf("  decode steps whose n-gram rows match the chosen tokens: %d of %d%s\n", matched, steps,
-               matched == steps ? "" : "  FAIL");
-        ok &= matched == steps;
+        printf("  decode rows whose n-gram rows match their tokens: %d of %d (%d steps mix known and fed rows)%s\n",
+               matched, rows_checked, fed_and_known, matched == rows_checked && fed_and_known ? "" : "  FAIL");
+        ok &= matched == rows_checked && fed_and_known > 0;
     }
 
     // The prefix cache's resume on layers 0-3, at lane level as the engine does it (Engine::start_state): request A
@@ -456,6 +512,187 @@ struct Qwen4Test {
                pages_equal ? "equal" : "DIFFER", history_right ? "= the last 2 tokens" : "WRONG",
                state_equal && pages_equal && history_right ? "" : "  FAIL");
         ok &= state_equal && pages_equal && history_right;
+    }
+
+    // Batched decode: requests at different positions in one step, each with its own state and pages. A after its 600
+    // tokens; A's first 300 tokens, then its rows 300 .. 302 as decode steps (the reference's prompt rows, by
+    // causality); for layer 3 also C after 3000 tokens, past the indexer budget, so dense and sparse rows share the
+    // step. Each request prefills alone (chunks of 600), then 3 steps of one row per request; every row's output
+    // against its own reference row. Layers 0 (Gated DeltaNet), 1 (n-gram layer) and 3 (QSA attention).
+    void batch() {
+        struct Module {
+            int layer;
+            std::vector<std::pair<std::string, id<MTLBuffer>>> inputs;
+            std::function<void()> encode;
+            id<MTLBuffer> output;
+            std::string output_key;
+            int width;
+        };
+        const int hidden = model.hidden, streams = model.hyper_streams * hidden;
+        const Module modules[] = {
+            {0, {{"attn_hc/mixed", ws.normalized}},
+             [&] { ops.linear_attention_inputs(0, ws), ops.gated_delta(0, ws), ops.output_projection(0, ws); },
+             ws.projected, "attn_out", hidden},
+            {1, {{"ngram_emb", ws.ngram_embedding}, {"h_in", ws.residual}}, [&] { ops.ple(1, ws); }, ws.ple_out, "ple_out",
+             streams},
+            {3, {{"attn_in", ws.normalized}},
+             [&] { ops.full_attention_inputs(3, ws), ops.sparse_attention(3, ws), ops.output_projection(3, ws); },
+             ws.projected, "attn_out", hidden}};
+        for (const Module& m : modules) {
+            std::vector<std::pair<std::string, int>> requests{{"A", 600}, {"A", 300}};  // (scenario, prompt length)
+            if (m.layer == 3) requests.push_back({"C", 3000});
+            auto key = [&](const std::string& call, const std::string& name) {
+                return call + "/L" + std::to_string(m.layer) + "/" + name;
+            };
+            clear_arena();
+            std::vector<std::vector<uint32_t>> states(requests.size()), pages(requests.size());
+            uint32_t next_page = memory.state_units * (uint32_t)requests.size();
+            for (size_t j = 0; j < requests.size(); j++) {
+                for (uint32_t u = 0; u < memory.state_units; u++) states[j].push_back(j * memory.state_units + u);
+                for (int p = 0; p < (requests[j].second + 3 + 31) / 32; p++) pages[j].push_back(next_page++);
+            }
+            for (size_t j = 0; j < requests.size(); j++) {
+                const mllm::Safetensors& file = scenario(requests[j].first);
+                for (int pos = 0; pos < requests[j].second; pos += 600) {
+                    const int n = std::min(600, requests[j].second - pos);
+                    ws.step_table = tables.begin(step + 1, step), step++;
+                    tables.write(ws.step_table, {{pos, n, pages[j], states[j]}});
+                    ws.request_count = 1, ws.tokens_per_request = n;
+                    for (const auto& [name, buffer] : m.inputs) put_values(buffer, rows_of(file, key("c0", name), pos, n));
+                    run(m.encode);
+                }
+            }
+            for (int k = 0; k < 3; k++) {
+                std::vector<mllm::StepTables::Row> rows;
+                for (size_t j = 0; j < requests.size(); j++) {
+                    const int position = requests[j].second + k;
+                    const auto [call, row] = at_position(requests[j].first, position);
+                    rows.push_back({position, 1, pages[j], states[j]});
+                    for (const auto& [name, buffer] : m.inputs) {
+                        const std::vector<float> values = rows_of(scenario(requests[j].first), key(call, name), row, 1);
+                        put_values(buffer, values, j * values.size());
+                    }
+                }
+                ws.step_table = tables.begin(step + 1, step), step++;
+                tables.write(ws.step_table, rows);
+                ws.request_count = (int)requests.size(), ws.tokens_per_request = 1;
+                run(m.encode);
+                const std::vector<float> got = bf16_values(m.output, requests.size() * m.width);
+                for (size_t j = 0; j < requests.size(); j++) {
+                    const int position = requests[j].second + k;
+                    const auto [call, row] = at_position(requests[j].first, position);
+                    check("layer " + std::to_string(m.layer) + ", step " + std::to_string(k) + ", " + requests[j].first +
+                              " at " + std::to_string(position),
+                          std::vector<float>(got.begin() + j * m.width, got.begin() + (j + 1) * m.width),
+                          rows_of(scenario(requests[j].first), key(call, m.output_key), row, 1));
+                }
+            }
+        }
+    }
+
+    // Layer 3 in the engine's 1024-row chunks. C's prompt as 1024 + 1024 + 952 against the reference; then a 15k
+    // context (C's inputs tiled; no reference that long) checked against the CPU: for the first and last rows of its
+    // last chunk and one decode step, the GPU's selected blocks against the top 512 recomputed from its queries and
+    // the block keys in the pages, and its attention output against the CPU's over those blocks' K/V and the row's
+    // own partial block (fp64).
+    void long_context() {
+        const mllm::Safetensors& file = scenario("C");
+        const int hidden = model.hidden, heads = model.query_heads, head_dim = model.head_dim;
+        const int ratio = model.indexer_compress_ratio, budget = model.indexer_budget / ratio, D = model.indexer_head_dim;
+        std::vector<uint32_t> state, pages;
+        for (uint32_t u = 0; u < memory.state_units; u++) state.push_back(u);
+        for (uint32_t p = 0; p < 16384 / 32; p++) pages.push_back(memory.state_units + p);
+        mllm::Workspace& w = long_ws;
+        auto run_chunk = [&](int pos, int n, const std::vector<float>& input) {
+            w.step_table = long_tables.begin(step + 1, step), step++;
+            long_tables.write(w.step_table, {{pos, n, pages, state}});
+            w.request_count = 1, w.tokens_per_request = n;
+            put_values(w.normalized, input);
+            run(w, [&] { ops.full_attention_inputs(3, w), ops.sparse_attention(3, w), ops.output_projection(3, w); });
+        };
+        clear_arena();
+        for (int pos = 0; pos < 3000; pos += 1024) {
+            const int n = std::min(1024, 3000 - pos);
+            run_chunk(pos, n, rows_of(file, "c0/L3/attn_in", pos, n));
+            check("C rows " + std::to_string(pos) + "+" + std::to_string(n) + " (1024-row chunks)",
+                  bf16_values(w.projected, (size_t)n * hidden), rows_of(file, "c0/L3/attn_out", pos, n));
+        }
+
+        const std::vector<float> c_input = rows_of(file, "c0/L3/attn_in", 0, 3000);
+        auto tiled = [&](int pos, int n) {
+            std::vector<float> rows((size_t)n * hidden);
+            for (int t = 0; t < n; t++)
+                std::copy_n(c_input.begin() + (size_t)((pos + t) % 3000) * hidden, hidden, rows.begin() + (size_t)t * hidden);
+            return rows;
+        };
+        auto page_row = [&](int position, size_t offset) {  // the bf16 row at `offset` in position's page
+            return (const uint16_t*)arena(pages[position / 32], offset);
+        };
+        // row r of the call just run (n rows from pos): the selection and the attention output against the CPU's
+        auto check_row = [&](int pos, int n, int r) {
+            const int position = pos + r, blocks = (position + 1) / ratio;
+            const uint16_t* q = (const uint16_t*)w.indexer_queries.contents + (size_t)r * model.indexer_heads * D;
+            std::vector<std::pair<float, int>> scores;
+            for (int j = 0; j < blocks; j++) {
+                const uint16_t* k = page_row(j * ratio + ratio - 1, memory.indexer_offset(0, 1, (j * ratio + ratio - 1) % 32));
+                float score = 0;
+                for (int h = 0; h < model.indexer_heads; h++) {
+                    float dot = 0;
+                    for (int d = 0; d < D; d++) dot += from_bf16(q[h * D + d]) * from_bf16(k[d]);
+                    score += std::max(dot, 0.0f);
+                }
+                scores.push_back({score / std::sqrt((float)D), j});
+            }
+            std::partial_sort(scores.begin(), scores.begin() + budget, scores.end(), std::greater<>());
+            std::set<int> want_blocks;
+            for (int j = 0; j < budget; j++) want_blocks.insert(scores[j].second);
+            const int32_t* picked = (const int32_t*)w.indexer_selected.contents + (size_t)r * budget;
+            int agree = 0;
+            bool ordered = true;
+            for (int j = 0; j < budget; j++) {
+                agree += want_blocks.count(picked[j]);
+                ordered &= picked[j] < blocks && (j == 0 || picked[j - 1] < picked[j]);
+            }
+            const bool selection_ok = ordered && agree >= budget * 99 / 100;
+            printf("  %-34s %d of %d blocks agree%s\n", ("position " + std::to_string(position) + " selection").c_str(), agree,
+                   budget, selection_ok ? "" : ordered ? "  FAIL" : "  FAIL (unordered or out of range)");
+            ok &= selection_ok;
+            std::vector<int> positions;  // what the GPU attended to
+            for (int j = 0; j < budget; j++)
+                for (int t = 0; t < ratio; t++) positions.push_back(picked[j] * ratio + t);
+            for (int t = blocks * ratio; t <= position; t++) positions.push_back(t);
+            std::vector<float> want((size_t)heads * head_dim), got((size_t)heads * head_dim);
+            const int per_kv = heads / model.key_value_heads;
+            for (int h = 0; h < heads; h++) {
+                const uint16_t* query = (const uint16_t*)w.query.contents + ((size_t)r * heads + h) * head_dim;
+                std::vector<double> logits, out(head_dim, 0.0);
+                for (int t : positions) {
+                    const uint16_t* k = page_row(t, memory.kv_offset(0, 0, h / per_kv, t % 32));
+                    double dot = 0;
+                    for (int d = 0; d < head_dim; d++) dot += (double)from_bf16(query[d]) * from_bf16(k[d]);
+                    logits.push_back(dot / std::sqrt((double)head_dim));
+                }
+                const double top = *std::max_element(logits.begin(), logits.end());
+                double total = 0;
+                for (size_t i = 0; i < positions.size(); i++) {
+                    const double p = std::exp(logits[i] - top);
+                    total += p;
+                    const uint16_t* v = page_row(positions[i], memory.kv_offset(0, 1, h / per_kv, positions[i] % 32));
+                    for (int d = 0; d < head_dim; d++) out[d] += p * from_bf16(v[d]);
+                }
+                for (int d = 0; d < head_dim; d++) {
+                    want[(size_t)h * head_dim + d] = (float)(out[d] / total);
+                    got[(size_t)h * head_dim + d] = from_bf16(((const uint16_t*)w.attention_heads.contents)[((size_t)h * n + r) * head_dim + d]);
+                }
+            }
+            check("position " + std::to_string(position) + " attention", got, want);
+        };
+        clear_arena();
+        const int context = 15 * 1024;
+        for (int pos = 0; pos < context; pos += 1024) run_chunk(pos, 1024, tiled(pos, 1024));
+        check_row(context - 1024, 1024, 0), check_row(context - 1024, 1024, 1023);
+        run_chunk(context, 1, tiled(context, 1));
+        check_row(context, 1, 0);
     }
 
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
@@ -528,7 +765,9 @@ int main(int argc, char** argv) {
                                                                     {"indexer", &Qwen4Test::indexer},
                                                                     {"stack", &Qwen4Test::stack},
                                                                     {"lanes", &Qwen4Test::lanes},
-                                                                    {"cache", &Qwen4Test::cache}};
+                                                                    {"cache", &Qwen4Test::cache},
+                                                                    {"batch", &Qwen4Test::batch},
+                                                                    {"long_context", &Qwen4Test::long_context}};
     if (argc == 1 || std::string(argv[1]) == "workspace") printf("workspace\n"), test.workspace();
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;

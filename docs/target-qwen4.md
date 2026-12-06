@@ -213,6 +213,8 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Kernel `sparse_attention`: one threadgroup per (KV head, row), one simdgroup per query head, fp32 online softmax over the selected blocks' tokens plus the row's own partial block.
   - It replaces dense attention only when some row is past the budget.
   - Outputs at cos ≥ 0.99997 for prefill chunks and decode steps.
+  - `test_qwen4 batch`: decode steps holding requests at different positions (600, 300 and, at layer 3, 3000 past the budget, so dense and sparse rows share a step). Every row is at cos ≥ 0.99998 for Gated DeltaNet, the n-gram layer and QSA attention.
+  - `test_qwen4 long_context`: C in 1024-row chunks is at cos ≥ 0.99997. At a 15k context (C's inputs tiled), the selection equals the CPU's top 512 (512 of 512) and attention is at cos 0.999999 vs fp64, for prefill rows and a decode step.
   - **Not yet:** the timing against dense at 3000 / 32k waits for the GPU go-ahead.
   - The prefill kernel reads K/V once per query, with no tiling across queries. Fine for decode; for prefill past 2k, timing will tell.
 - [x] **N-gram embedding (CPU):**
@@ -277,7 +279,7 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Decode hashes rows with a known token at submit. For a row fed on the GPU, a listener on `event` (step N done) hashes it, then sets `ngram_event` = N + 2.
   - Step N + 1 splits its encoder before `ple` (fence plus `encodeWaitForEvent`), so layer 0 runs meanwhile.
   - Speculative decoding and ANE prefill refuse n-gram models.
-  - `test_qwen4 lanes`: the spec cut to layers 0–3, a real prefill lane plus a decode lane with 5 fed steps, 2 in flight. All 6 steps' embeddings equal the CPU's for the chosen tokens, byte for byte.
+  - `test_qwen4 lanes`: the spec cut to layers 0–3, a real prefill lane plus a decode lane, 6 steps, 2 in flight. A second request joins at step 2 with a known token, so one step mixes a known and a fed row. All 10 rows' embeddings equal the CPU's for their tokens, byte for byte.
   - **Not yet:** the wait per step in µs, cold and warm. It needs full-model decode, so it moves to group 7's speed item.
 - [x] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
 
