@@ -19,6 +19,7 @@ enum class Op {
     final_norm,
     // arena: reads and writes K/V pages or recurrent state. Always the GPU.
     full_attention,  // RoPE, K/V into pages, attention, * sigmoid(gate)
+    sparse_attention,  // full_attention over the QSA indexer's top blocks (its keys into the pages too)
     gated_delta,     // short conv, gated delta rule, gated RMSNorm
 };
 

@@ -18,7 +18,7 @@ Steps fall into three groups, decided by what they touch. The group says where t
 | Group | Touches | Runs on | Today's steps |
 |---|---|---|---|
 | weights | Weights and the row's activations only | GPU, or ANE in prefill | `full_attention_inputs`, `linear_attention_inputs`, `attention_output`, `dense_mlp`, `final_norm` |
-| arena | K/V pages or recurrent state | GPU | `full_attention`, `gated_delta` |
+| arena | K/V pages or recurrent state | GPU | `full_attention`, `sparse_attention`, `gated_delta` |
 | table | A table lookup | GPU (`embed`); CPU for the n-gram tables | `embed` |
 
 A **segment** runs from just after one arena step to the next arena step, inclusive. Segment `i` is Python's `dense(i)`
@@ -43,14 +43,14 @@ Qwen4 has these new step kinds:
 - `route`: the router, in fp32, plus top-8;
 - `experts`: gathered 4-bit SwiGLU over the routed experts, weighted;
 - `shared_expert`;
-- `indexer` and `sparse_attention`: QSA;
+- `sparse_attention`: QSA, the indexer then attention over its top blocks (`index_qk` is projected in `full_attention_inputs`);
 - `ngram`: the CPU table lookup, then the short conv;
 - `mixer_out`: the final stream mix.
 
 ```
 embed (tiled to 4 streams)
 per layer:  hyper_mix_in(attn), full/linear inputs               (weights)  ┐ ANE call B
-            indexer + sparse full_attention | gated_delta        (arena)
+            sparse_attention | gated_delta                       (arena)
             attention_output, hyper_inject(attn)                 (weights)  ┐
             hyper_mix_in(mlp), shared_expert                     (weights)  ┘ ANE call A
             route, experts                                       (GPU: fp32 router, gathered experts)

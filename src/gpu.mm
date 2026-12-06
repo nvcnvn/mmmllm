@@ -186,6 +186,10 @@ void GpuOps::load_kernels() {
     hyper_inject_kernel = pipeline(@"hyper_inject");
     route_kernel = pipeline(@"route");
     ple_gate_kernel = pipeline(@"ple_gate");
+    indexer_inputs_kernel = pipeline(@"indexer_inputs");
+    indexer_blocks_kernel = pipeline(@"indexer_blocks");
+    indexer_select_kernel = pipeline(@"indexer_select");
+    sparse_attention_kernel = pipeline(@"sparse_attention");
     ple_conv_kernel = pipeline(@"ple_conv_4_3");
     expert_qmv_kernel = pipeline(@"expert_qmv");
     gather_qmm_kernel = pipeline(@"gather_qmm_rhs", {{201, true}, {202, true}});  // align_N, align_K (checked at load)
@@ -285,6 +289,14 @@ GpuOps::Layer GpuOps::load_layer(const Weights& weights, const std::string& pref
         layer.value_projection = weights_at("self_attn.v_proj");
         layer.query_norm = tensor_at("self_attn.q_norm.weight");
         layer.key_norm = tensor_at("self_attn.k_norm.weight");
+        if (has("self_attn.indexer.index_qk_proj.weight")) {  // Qwen4's QSA indexer
+            layer.indexer_projection = weights_at("self_attn.indexer.index_qk_proj");
+            layer.indexer_query_norm = tensor_at("self_attn.indexer.q_layernorm.weight");
+            layer.indexer_key_norm = tensor_at("self_attn.indexer.k_layernorm.weight");
+            if (spec.indexer_head_dim != 128 || spec.indexer_compress_ratio != 4 || spec.indexer_heads > 16 ||
+                spec.head_dim != 256 || layer.indexer_projection.out_size != (spec.indexer_heads + 1) * 128)
+                throw std::runtime_error(prefix + "indexer: kernels built for 128-wide keys, blocks of 4, head_dim 256");
+        }
         return layer;
     }
     layer.attention_output = weights_at("linear_attn.out_proj");
@@ -333,6 +345,14 @@ Workspace GpuOps::workspace(int chunk, int max_batch, int max_ctx) {
         ws.hyper_low = mem.buffer(row_bytes * spec.hyper_lowrank);
         ws.attention_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
         ws.mlp_inject = mem.buffer((size_t)ws.max_rows * spec.hyper_streams * sizeof(float));
+    }
+    if (spec.indexer_heads) {
+        const int blocks = max_ctx / spec.indexer_compress_ratio, budget = spec.indexer_budget / spec.indexer_compress_ratio;
+        ws.indexer_qk = mem.buffer(row_bytes * (spec.indexer_heads + 1) * spec.indexer_head_dim);
+        ws.indexer_queries = mem.buffer(row_bytes * spec.indexer_heads * spec.indexer_head_dim);
+        ws.indexer_scores = mem.buffer((size_t)ws.max_rows * std::max(blocks, 1) * sizeof(float));
+        ws.indexer_selected = mem.buffer((size_t)ws.max_rows * budget * sizeof(int32_t));
+        ws.indexer_counts = mem.buffer((size_t)ws.max_rows * sizeof(int32_t));
     }
     if (!spec.ple_layers.empty()) {
         const size_t streams_bytes = row_bytes * spec.hyper_streams * spec.hidden;
@@ -713,6 +733,12 @@ void GpuOps::full_attention(int i, Workspace& ws) {
     full_attention(layers[i], ws);
 }
 
+void GpuOps::sparse_attention(int i, Workspace& ws) {
+    begin(ws);
+    assert(layers.at(i).indexer_projection.out_size && "no indexer in this layer");
+    full_attention(layers[i], ws, true);
+}
+
 void GpuOps::gated_delta(int i, Workspace& ws) {
     begin(ws);
     assert(layers.at(i).is_linear);
@@ -808,6 +834,8 @@ void GpuOps::start_layer(const Layer& layer, Workspace& ws, int rows) {
     before_dispatch(), [encoder dispatchThreads:MTLSizeMake(head_dim, (size_t)rows * spec.query_heads, 1)
                            threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
     normalize(layer.query_norm, {ws.query}, {ws.query}, rows * spec.query_heads, head_dim);
+    if (layer.indexer_projection.out_size)
+        independent = true, multiply_weights(layer.indexer_projection, {ws.normalized}, {ws.indexer_qk}, rows);
     if (merged) {  // key, value follow query | gate in ws.query_and_gate; value stays there (full_attention reads it)
         independent = true, normalize(layer.key_norm, {ws.query_and_gate, layer.query_projection.out_size * ELEM}, {ws.key},
                                       spec.key_value_heads, head_dim);
@@ -984,7 +1012,7 @@ static float attention_scale(int head_dim) { return 1.0f / std::sqrt((float)head
 // * sigmoid(query_gate). Lane contract: Python's GPU path never pads, and MLX picks kernels by query length, so
 // ws.tokens_per_request is the row's n_valid when there is one request (prefill; g6's ANE lane converts its padded
 // output to n rows before the arena step). More requests is decode: one token each, rows with n == 0 are skipped.
-void GpuOps::full_attention(const Layer& layer, Workspace& ws) {
+void GpuOps::full_attention(const Layer& layer, Workspace& ws, bool sparse) {
     const int requests = ws.request_count, tokens = ws.tokens_per_request, heads = spec.query_heads,
               head_dim = spec.head_dim;
     const uint32_t* table_words = (const uint32_t*)ws.step_table.contents;  // the CPU wrote it this step
@@ -1001,7 +1029,16 @@ void GpuOps::full_attention(const Layer& layer, Workspace& ws) {
     rotate_positions(ws.query, heads, ws);
     independent = true, rotate_positions(ws.key, spec.key_value_heads, ws);
     write_keys_values(layer, ws);
-    if (fused_attention_fits(tokens, heads / spec.key_value_heads))
+    if (sparse && index_blocks(layer, ws, longest_context)) {
+        [encoder setComputePipelineState:sparse_attention_kernel];
+        set_buffer(encoder, {ws.query}, 0), set_buffer(encoder, {mem.arena_buffer}, 1), set_buffer(encoder, {ws.step_table}, 2);
+        set_value(encoder, key_value_layout(mem, spec, layer.full_index), 3);
+        set_buffer(encoder, {ws.indexer_selected}, 4), set_buffer(encoder, {ws.indexer_counts}, 5);
+        set_buffer(encoder, {ws.attention_heads}, 6), set_value(encoder, tokens, 7);
+        set_value(encoder, spec.indexer_budget / spec.indexer_compress_ratio, 8), set_value(encoder, attention_scale(head_dim), 9);
+        before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(spec.key_value_heads, requests * tokens, 1)
+                               threadsPerThreadgroup:MTLSizeMake(32 * heads / spec.key_value_heads, 1, 1)];
+    } else if (fused_attention_fits(tokens, heads / spec.key_value_heads))
         attention_fused(layer, ws, shortest_context, longest_context);
     else
         attention_unfused(layer, ws, longest_context);
@@ -1011,6 +1048,41 @@ void GpuOps::full_attention(const Layer& layer, Workspace& ws) {
     set_buffer(encoder, {ws.attention_result}, 2), set_value(encoder, tokens, 3);
     before_dispatch(), [encoder dispatchThreads:MTLSizeMake(head_dim, heads, requests * tokens)
                            threadsPerThreadgroup:MTLSizeMake(head_dim, 1, 1)];
+}
+
+struct IndexerLayout {  // kernels/indexer.metal's
+    uint64_t unit, raw, block;
+    int page_tokens, tokens, n_state;
+};
+
+// QSAIndexer: queries and raw keys from ws.indexer_qk, the block keys this step completes; then, when some row has more
+// complete blocks than the budget (indexer_budget / compress_ratio), each row's selection (true: sparse_attention
+// reads it). Below that every row attends to its whole past, as the reference's causal mask.
+bool GpuOps::index_blocks(const Layer& layer, Workspace& ws, int longest_context) {
+    const int rows = ws.request_count * ws.tokens_per_request, heads = spec.indexer_heads;
+    const int ratio = spec.indexer_compress_ratio, budget = spec.indexer_budget / ratio;
+    const IndexerLayout layout{mem.arena.unit_bytes, mem.indexer_offset(layer.full_index, 0, 0),
+                               mem.indexer_offset(layer.full_index, 1, 0), mem.page_tokens, ws.tokens_per_request,
+                               (int)mem.state_units};
+    const float log2_base = std::log2(ROTATION_BASE);
+    [encoder setComputePipelineState:indexer_inputs_kernel];
+    set_buffer(encoder, {ws.indexer_qk}, 0), set_buffer(encoder, layer.indexer_query_norm, 1);
+    set_buffer(encoder, {ws.indexer_queries}, 2), set_buffer(encoder, {mem.arena_buffer}, 3);
+    set_buffer(encoder, {ws.step_table}, 4), set_value(encoder, layout, 5), set_value(encoder, log2_base, 6);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(heads + 1, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [encoder setComputePipelineState:indexer_blocks_kernel];
+    set_buffer(encoder, layer.indexer_key_norm, 0), set_buffer(encoder, {mem.arena_buffer}, 1);
+    set_buffer(encoder, {ws.step_table}, 2), set_value(encoder, layout, 3), set_value(encoder, log2_base, 4);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(ws.tokens_per_request / ratio + 1, ws.request_count, 1)
+                           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (longest_context / ratio <= budget) return false;
+    [encoder setComputePipelineState:indexer_select_kernel];
+    set_buffer(encoder, {ws.indexer_queries}, 0), set_buffer(encoder, {mem.arena_buffer}, 1);
+    set_buffer(encoder, {ws.step_table}, 2), set_value(encoder, layout, 3), set_buffer(encoder, {ws.indexer_scores}, 4);
+    set_buffer(encoder, {ws.indexer_selected}, 5), set_buffer(encoder, {ws.indexer_counts}, 6), set_value(encoder, heads, 7);
+    set_value(encoder, budget, 8), set_value(encoder, ws.max_context / ratio, 9);
+    before_dispatch(), [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    return true;
 }
 
 // mlx fast::rope (rope.cpp), in place: the first ROTATED_DIMS of each head rotate, the rest stays (MLX copies it).

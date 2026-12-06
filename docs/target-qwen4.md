@@ -175,7 +175,7 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
 - [x] **Full attention with Qwen4 shapes:** 16 query / 2 KV heads, head_dim 256, the gate inside `q_proj`, RoPE on 64 of 256 dims with θ = 1e7. Context ≤ 2048, so this is plain causal attention. **Check:** layer 3's `Attention` output and K/V pages on the 600-token prompt, prefill and decode.
 
   **Done:** it needed no new kernel, since Qwen3.5's full attention has the same structure. `test_qwen4 attention` (A and B, as above): outputs ≥ 0.99996, K/V pages ≥ 0.99999.
-- [ ] **QSA indexer:** (as read in mlx-lm: the cache holds only the raw keys, `index_qk_proj`'s last 128 with no norm and no RoPE. Each call pools every complete block (the mean of 4, in fp32), then applies `k_layernorm`, then `block_rope` with scale 4, i.e. at the block's first token. Queries get `q_layernorm`, then RoPE at their own position. Storing the pooled block key once its block completes is our optimization, and it must equal the re-pooled key.)
+- [x] **QSA indexer:** (as read in mlx-lm: the cache holds only the raw keys, `index_qk_proj`'s last 128 with no norm and no RoPE. Each call pools every complete block (the mean of 4, in fp32), then applies `k_layernorm`, then `block_rope` with scale 4, i.e. at the block's first token. Queries get `q_layernorm`, then RoPE at their own position. Storing the pooled block key once its block completes is our optimization, and it must equal the re-pooled key.)
   - `index_qk_proj`, then the q/k layer norms;
   - RoPE: queries at their own position, block keys at the block's first token (offset − 3, as in `_update_cache`);
   - the raw keys go into the pages;
@@ -184,7 +184,24 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - the selection is the top 512 blocks plus the query's own partial block.
 
   **Check:** below 2048 tokens of context nothing is selected. On the 3000-token prompt the selected blocks overlap the reference ≥ 99% for every query (print the near-ties), for prefill rows and decode steps.
-- [ ] **Sparse attention:** decode gathers the selected (k+1)·4 positions from the pages and runs SDPA with the `valid` mask. Prefill uses indexed attention over each query's selection; compare with upstream mlx-lm's `kernels/sparse_attention.py`. **Check:** layer 3 on the 3000-token prompt reaches cos ≥ 0.999, prefill and decode. Time it against dense attention at 3000 and 32k tokens of context (random K/V for 32k).
+
+  **Done:** `src/kernels/indexer.metal`.
+  - `full_attention_inputs` also projects `index_qk` when the layer has the weights, on the merged one-row path too.
+  - `indexer_inputs`: queries (norm + RoPE), raw keys into the pages.
+  - `indexer_blocks`: the block keys this step completes, stored at each block's last row.
+  - `indexer_select`: a row with at most 512 complete blocks takes them all, which equals the reference's mask because invisible blocks are never picked. Past 512 it takes the top 512 by fp32 score: bisection on the score bits, ties to the earliest, in block order.
+  - So the selection depends only on the row's own position, not on the call's length.
+  - `test_qwen4 indexer` (C: 3000 tokens as 5 × 600, then 3 decode steps):
+    - 952 rows past the budget, worst overlap 510 of 512;
+    - raw keys at cos 0.999998.
+- [x] **Sparse attention:** decode gathers the selected (k+1)·4 positions from the pages and runs SDPA with the `valid` mask. Prefill uses indexed attention over each query's selection; compare with upstream mlx-lm's `kernels/sparse_attention.py`. **Check:** layer 3 on the 3000-token prompt reaches cos ≥ 0.999, prefill and decode. Time it against dense attention at 3000 and 32k tokens of context (random K/V for 32k).
+
+  **Done (correctness):** the step kind `sparse_attention(i)`.
+  - Kernel `sparse_attention`: one threadgroup per (KV head, row), one simdgroup per query head, fp32 online softmax over the selected blocks' tokens plus the row's own partial block.
+  - It replaces dense attention only when some row is past the budget.
+  - Outputs at cos ≥ 0.99997 for prefill chunks and decode steps.
+  - **Not yet:** the timing against dense at 3000 / 32k waits for the GPU go-ahead.
+  - The prefill kernel reads K/V once per query, with no tiling across queries. Fine for decode; for prefill past 2k, timing will tell.
 - [x] **N-gram embedding (CPU):**
   - the hash constants: splitmix64 multipliers, and table sizes that are the first primes after `ngram_vocab_size_base`;
   - the EOS shift (`_ngram_tokens`) and the XOR-mod hash;

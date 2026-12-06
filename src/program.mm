@@ -28,7 +28,7 @@ Program program_of(const ModelSpec& spec) {
     throw std::runtime_error(spec.family + " isn't supported yet (docs/target-qwen4.md)");
 }
 
-bool touches_arena(Op op) { return op == Op::full_attention || op == Op::gated_delta; }
+bool touches_arena(Op op) { return op == Op::full_attention || op == Op::sparse_attention || op == Op::gated_delta; }
 
 void encode(GpuOps& ops, Workspace& ws, const Step& step) {
     switch (step.op) {
@@ -39,6 +39,7 @@ void encode(GpuOps& ops, Workspace& ws, const Step& step) {
         case Op::dense_mlp: return ops.dense_mlp(step.layer, ws);
         case Op::final_norm: return ops.final_norm(ws);
         case Op::full_attention: return ops.full_attention(step.layer, ws);
+        case Op::sparse_attention: return ops.sparse_attention(step.layer, ws);
         case Op::gated_delta: return ops.gated_delta(step.layer, ws);
     }
 }

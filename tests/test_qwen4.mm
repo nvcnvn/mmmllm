@@ -1,7 +1,7 @@
 // Qwen4 module checks (docs/target-qwen4.md group 3): each GpuOps op alone, with the real layer weights, on
 // py/dump_qwen4_ref.py's fp32 inputs (rounded to bf16), against its fp32 outputs: cos >= 0.9999 unless a check says
 // otherwise. Rows: 1 (decode), 8 (a decode batch) and 600 (one prefill chunk), the prompt's first rows.
-// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple); none: all. Skips when the checkpoint or the dumps aren't there.
+// `test_qwen4 [module]` runs one module (hyper, router, experts, gdn, attention, ple, indexer); none: all. Skips when the checkpoint or the dumps aren't there.
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -131,7 +131,7 @@ struct Qwen4Test {
     void attention() {
         const int heads = model.key_value_heads, head_dim = model.head_dim;
         replay(3, {{"attn_in", ws.normalized}}, [&] {
-            ops.full_attention_inputs(3, ws), ops.full_attention(3, ws), ops.output_projection(3, ws);
+            ops.full_attention_inputs(3, ws), ops.sparse_attention(3, ws), ops.output_projection(3, ws);
         }, ws.projected, "attn_out", model.hidden, [&](const mllm::Safetensors& file, const std::string& at, int context) {
             for (int kv = 0; kv < 2; kv++) {
                 std::vector<float> got;  // [heads, context, head_dim], as the reference's
@@ -257,6 +257,60 @@ struct Qwen4Test {
             }
     }
 
+    // Layer 3's attention past the indexer budget (C: 3000 tokens, fed as 5 chunks of 600 since rows are causal, then
+    // 3 decode steps): the raw indexer keys in the pages, each row's selected blocks against the reference's mask
+    // (overlap; ties make a few swaps fair), and the output (cos >= 0.999: a swapped block changes it a little)
+    void indexer() {
+        const mllm::Safetensors& file = scenario("C");
+        const int layer = 3, hidden = model.hidden, ratio = model.indexer_compress_ratio;
+        const int budget = model.indexer_budget / ratio;
+        clear_arena();
+        int pos = 0;
+        double worst_overlap = 1;
+        int rows_selected = 0, rows_below = 0;
+        for (int call = 0; call < 4; call++) {
+            const std::string at = "c" + std::to_string(call) + "/L3/";
+            const int length = call ? 1 : 3000;
+            const std::vector<float> input = all(file, at + "attn_in"), output = all(file, at + "attn_out");
+            const mllm::Tensor& mask_tensor = file.at(at + "sel_mask");
+            const uint8_t* mask = file.data(mask_tensor);
+            const int64_t mask_columns = mask_tensor.shape[3];
+            for (int start = 0; start < length; start += 600) {
+                const int n = std::min(600, length - start);
+                set_table(pos, n);
+                for (size_t i = 0; i < (size_t)n * hidden; i++)
+                    ((uint16_t*)ws.normalized.contents)[i] = to_bf16(input[(size_t)start * hidden + i]);
+                run([&] { ops.full_attention_inputs(layer, ws), ops.sparse_attention(layer, ws), ops.output_projection(layer, ws); });
+                const std::string what = "C call " + std::to_string(call) + " rows " + std::to_string(start) + "+" +
+                                         std::to_string(n);
+                check("output, " + what, bf16_values(ws.projected, (size_t)n * hidden),
+                      std::vector<float>(output.begin() + (size_t)start * hidden, output.begin() + (size_t)(start + n) * hidden),
+                      0.999);
+                for (int r = 0; r < n; r++) {
+                    const int position = pos + r, blocks = (position + 1) / ratio;
+                    if (blocks <= budget) continue;
+                    const int32_t* picked = (const int32_t*)ws.indexer_selected.contents + (size_t)r * budget;
+                    const uint8_t* mask_row = mask + (size_t)(start + r) * mask_columns;
+                    int agree = 0;
+                    for (int j = 0; j < budget; j++) agree += mask_row[picked[j] * ratio] != 0;
+                    const double overlap = (double)agree / budget;
+                    worst_overlap = std::min(worst_overlap, overlap);
+                    rows_selected++, rows_below += overlap < 0.99;
+                }
+                pos += n;
+            }
+        }
+        printf("  selection: %d rows past the budget, worst overlap %.4f, %d below 0.99%s\n", rows_selected, worst_overlap,
+               rows_below, rows_below ? "  FAIL" : "");
+        ok &= rows_selected > 900 && !rows_below;
+        std::vector<float> keys;  // the raw keys of all 3003 positions [1, 1, T, 128]
+        for (int t = 0; t < pos; t++) {
+            const uint16_t* row = (const uint16_t*)arena(memory.state_units + t / 32, memory.indexer_offset(0, 0, t % 32));
+            for (int d = 0; d < model.indexer_head_dim; d++) keys.push_back(from_bf16(row[d]));
+        }
+        check("raw indexer keys", keys, all(file, "c3/L3/state/idx_k"));
+    }
+
     // The n-gram layer (layer 1) from the reference's embedding rows: its output and the conv window after every call
     void ple() {
         const int layer = model.ple_layers.at(0), width = model.hyper_streams * model.hidden;
@@ -323,7 +377,8 @@ int main(int argc, char** argv) {
                                                                     {"experts", &Qwen4Test::experts},
                                                                     {"gdn", &Qwen4Test::gdn},
                                                                     {"attention", &Qwen4Test::attention},
-                                                                    {"ple", &Qwen4Test::ple}};
+                                                                    {"ple", &Qwen4Test::ple},
+                                                                    {"indexer", &Qwen4Test::indexer}};
     for (const auto& [name, module] : modules) {
         if (argc > 1 && name != argv[1]) continue;
         printf("%s\n", name.c_str());

@@ -118,6 +118,9 @@ struct Workspace {
     id<MTLBuffer> shared_out, shared_scale;
     // The n-gram layer: ngram_embedding [rows, ple_embed_dim] (the CPU writes it); ple_key / ple_query / ple_gated /
     // ple_normed / ple_out [rows, streams * hidden], ple_value [rows, hidden]
+    // The QSA indexer: indexer_qk [rows, (heads + 1) * 128], indexer_queries [rows, heads, 128], indexer_scores
+    // [rows, max_context / 4] fp32, indexer_selected [rows, budget / 4] block ids, indexer_counts [rows]
+    id<MTLBuffer> indexer_qk, indexer_queries, indexer_scores, indexer_selected, indexer_counts;
     id<MTLBuffer> ngram_embedding, ple_key, ple_query, ple_gated, ple_normed, ple_out, ple_value;
 };
 

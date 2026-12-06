@@ -77,6 +77,9 @@ public:
     // request needs tokens_per_request == 1 (decode).
     // full_attention: RoPE, keys / values into pages, attention over pos + n keys, * sigmoid(query_gate).
     void full_attention(int i, Workspace& ws);
+    // The same over each row's selection: QSA indexer (raw keys and block keys into the pages; past indexer_budget,
+    // the top blocks by its score) then attention over those blocks and the row's own partial block
+    void sparse_attention(int i, Workspace& ws);
     // gated_delta: ws.query_key_value / output_gate / update_rate_input / decay_input -> conv (its state updated in the
     // row's state span), gated delta rule (state updated in place), gated RMSNorm -> ws.attention_result [requests,
     // tokens, linear_value_heads * linear_value_dim]; ws.query_key_value is overwritten.
@@ -169,6 +172,8 @@ private:
         QuantizedWeights feed_forward_gate, feed_forward_up, feed_forward_down, attention_output;
         QuantizedWeights query_projection, key_projection, value_projection;  // full
         Buf query_norm, key_norm;
+        QuantizedWeights indexer_projection;           // Qwen4's QSA indexer (out_size 0: none)
+        Buf indexer_query_norm, indexer_key_norm;
         QuantizedWeights query_key_value_projection, output_gate_projection, update_rate_projection, decay_projection;  // linear
         Buf conv_weights, decay_log_base, decay_bias, output_norm;
         // One row (see merge_projections): the projections that read ws.normalized as one multiply, weights back to
@@ -189,7 +194,8 @@ private:
     void add_attention_output(const Layer& previous, Workspace& ws, int rows);
     void add_feed_forward(const Layer& previous, Workspace& ws, int rows);
 
-    void full_attention(const Layer& layer, Workspace& ws);
+    void full_attention(const Layer& layer, Workspace& ws, bool sparse = false);
+    bool index_blocks(const Layer& layer, Workspace& ws, int longest_context);
     void rotate_positions(id<MTLBuffer> heads_buffer, int heads, const Workspace& ws);
     void write_keys_values(const Layer& layer, Workspace& ws);
     void attention_fused(const Layer& layer, const Workspace& ws, int shortest_context, int longest_context);
@@ -237,7 +243,8 @@ private:
     id<MTLComputePipelineState> embed_kernel, normalize_kernel, normalize_wide_kernel, add_kernel, activate_gate_kernel,
         activate_gate_precise_kernel, split_query_gate_kernel, concat_rows_kernel;
     id<MTLComputePipelineState> hyper_norm_kernel, hyper_gates_kernel, hyper_mix_kernel, hyper_inject_kernel, route_kernel,
-        expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
+        expert_qmv_kernel, gather_qmm_kernel, ple_gate_kernel, ple_conv_kernel,
+        indexer_inputs_kernel, indexer_blocks_kernel, indexer_select_kernel, sparse_attention_kernel, sort_pairs_kernel, gather_pair_rows_kernel, combine_experts_kernel;
     // full attention: attention_long_context_blocks [threads per group fit / exceed the limit]
     id<MTLComputePipelineState> rotate_positions_kernel, write_keys_values_kernel, attention_short_context,
         attention_long_context_blocks[2], attention_long_context_combine, sigmoid_gate_kernel;
