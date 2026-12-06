@@ -1,0 +1,173 @@
+# Qwen4-35B-A3B checklist
+
+Target: `mlx-community/Qwen4-35B-A3B-4bit` on the M4 Pro (model_type `qwen4_moe`, 4-bit affine, group 64, 30 GB, already downloaded to `$HF_HOME` on the T5). The reference code is mlx-lm's `qwen4_exp` (`mlx_lm/models/qwen4_exp/`, already in `.venv`; upstream has since added the sparse prefill kernel). llama.cpp's `conversion/qwen4exp.py` is a second reading. Every item ends in a **Check**. An item is done only when its check passes.
+
+What we add over mlx-lm, and why this port exists: **prefill split between the ANE and the GPU.** The ANE runs each layer's dense share. The GPU runs the routed experts, the recurrence and attention. The spike in `tools/ane_moe/` measured this at S=1024 per linear layer, with random weights: ANE ~18–20 ms next to GPU ~17 ms, against 36–42 ms GPU-only. That's up to ~2× prefill. The rest is what the engine already brings: paged KV under a RAM budget, the prefix cache with linear-state snapshots, decode that doesn't stall behind prefill, and the n-gram tables kept off the GPU.
+
+## Decisions
+- **Accuracy is measured against an fp32 forward, not against mlx-lm (user: tolerance, not bit-exact, 2026-12-06).** On this model mlx-lm's own bf16 output is far from fp32: mean KL 1.77e-2, top-1 95.3%, because MoE routing flips at near-ties (`tools/ane_moe/fp16_range.py`). Two bars:
+  - **Unit checks:** cosine ≥ 0.9999 against the same module run in fp32 by mlx-lm.
+  - **Whole model:** mean KL vs fp32 ≤ 1.3× mlx-lm's own KL vs fp32 on the same prompts, and top-1 vs fp32 no more than 1 point under mlx-lm's.
+
+  We choose our own kernels for MoE, sparse attention and the hyper-connections. Qwen3.5/3.6 keep their bit-exact golden tests, and `make test` must stay green for them after every item.
+- **Unit first, integration last.**
+  - Every item before group 7 is checked with the weights of at most layers 0–3 (linear, linear + n-gram, linear, full) and small inputs. Those checks run in seconds and are light on CPU, but the n-gram layer reads its ~11 GB of tables.
+  - Runs that stream all 40 layers one at a time go under `~/.claude/bin/res` (2 CPU, 16 GB) and the shared heavy lock. That covers the fp32 reference dumps and `fp16_range.py`.
+  - The whole 35B loaded at once runs only in group 7.
+  - While another session uses the CPU, build with `make -j4`.
+- **The GPU path comes first, then ANE prefill.** Decode is GPU-only on any plan, and the GPU path is the baseline the ANE split is measured against. Groups 1–5 build it, group 6 adds the ANE.
+- **What the ANE runs** (in fp16; the range check showed 28× headroom on real weights):
+  - **Call A:** out_proj or o_proj, inject, the MLP hyper-connection, the shared expert and its gate.
+  - **Call B:** inject, the next layer's attention hyper-connection, then that layer's projections. In linear layers: qkv, z, b, a. In full layers: q (with the gate), k, v, `index_qk_proj`, and the q/k norms.
+  - **The router stays on the GPU in fp32.** An fp16 router raised KL vs fp32 from 2.01e-2 to 2.66e-2.
+  - **Hyper-connections are written as 4 slices of 2048,** never as a reshape to [S, 4, H] with a mean: 5.3 ms against 59 ms.
+  - **Weights are baked into the compiled models as fp16** (one compiled model per layer, ~3.6 GB more memory). The engine's existing weight-input route would make the GPU dequantize every layer, and the GPU is the busier side here. int8 baked weights (~1.8 GB) are a later trial.
+- **The n-gram tables stay on the CPU from the start.** They are 16 hashed tables of ~10M × 128 values, ~11 GB at 4-bit, and each token reads only 16 rows.
+  - The tables stay memory-mapped from the HF files and out of the GPU weights cache. The CPU hashes, gathers and dequantizes the rows into a small shared buffer.
+  - Prefill gets its rows before encoding. Decode waits for them before layer 1, the n-gram layer (`ple_layer_ids: [2]` counts from 1).
+  - Item 5.1 measures the stall. If it costs more than about 2% of a decode step, the tables move to the GPU.
+- **Reference data:** `py/dump_qwen4_ref.py` (item 0.3) writes per-module inputs and fp32 outputs to `/Volumes/T5/cache/mllm/golden/qwen4-modules/`, which is not in git. Tests read it through `tests/golden.h`.
+- **Not in this list:** the MTP head, the vision tower, and image input. They are refused with a clear error (item 5.4).
+
+## 0. Setup and reference
+- [x] Download `mlx-community/Qwen4-35B-A3B-4bit` (2026-12-06, 30 GB).
+- [ ] Checkpoint layout. **Check:** mlx-lm's `Model.sanitize` leaves the checkpoint's key set unchanged. That tells us whether our loader must handle n-gram row shards, a split block inject, or norms stored as `w` instead of `1 + w` (`qwen4_exp/checkpoint.py`). Write the answer here.
+- [ ] `py/dump_qwen4_ref.py`: load layers 0–3, `embed_tokens`, `hyper_connection_mixer` and `lm_head` lazily (as `fp16_range.py` does). Run mlx-lm's own modules in fp32 on these inputs:
+  - a 600-token prompt as 1 chunk + 3 decode steps;
+  - the same prompt as 2 chunks, so state carries across chunks;
+  - a 3000-token prompt, past `indexer_budget` = 2048, + 3 decode steps;
+  - a token sequence with an EOS inside it.
+
+  For every module, dump the input, the output and the cache state:
+  - the streams `h` before and after each sublayer, and each `GatedResidual`'s `(mixed, inject)`;
+  - for `SparseMoeBlock`: router logits, top-8 ids and weights, the output;
+  - for `GatedDeltaNet`: the output with its conv and recurrent state;
+  - for `QSAIndexer`: raw keys, block keys, the selection `(tok, valid)`;
+  - the `Attention` output;
+  - for `NGramEmbedding`: the rows, the hash constants, cache slot 3;
+  - for `PLELayer`: the output and conv state;
+  - the mixer output, and the top-64 logits + logsumexp.
+
+  **Check:** two runs are byte-identical, and the whole script runs in under a minute.
+- [ ] `py/dump_qwen4_fp32.py`: stream all 40 layers one at a time (the `fp16_range.py` loop) to get the top-64 logits + logsumexp of an fp32 forward and of mlx-lm's bf16 forward. Use the 3 chat prompts plus their 64 greedy tokens taken from mlx-lm, and an 8k-token prompt. These files set the whole-model bars in group 7. **Check:** the bf16-vs-fp32 numbers for the 1024-token prompt of `fp16_range.py` come out the same (KL 1.77e-2, top-1 95.3%).
+
+## 1. Spec and weights
+- [ ] `ModelSpec` gets the Qwen4 fields:
+  - `hc_count`, `hc_lowrank`;
+  - experts, top-k, `moe_intermediate`, `shared_intermediate`;
+  - `indexer_heads`, `indexer_head_dim`, `indexer_budget`, `indexer_compress_ratio`;
+  - `ngram_size`, `heads_per_ngram`, `ngram_vocab_size_base`, `ple_embed_dim`, `ple_conv_kernel`, `ple_layer_ids`;
+  - `eos`, `seed` (1234 when the config has none);
+  - `output_gate_type` (`sigmoid`; Qwen3.5 uses `silu`);
+  - `rms_norm_eps`, which removes the ponytail in `gpu.h:101`.
+
+  Text-only M-RoPE equals plain RoPE, so `mrope_section` is read and ignored. **Check:** `test_spec` gets every field from the Qwen4 `config.json`, and the 0.8B / 9B / 27B specs stay unchanged.
+- [ ] Weights: load the Qwen4 tensor names:
+  - `attn_hyper_connection`, `mlp_hyper_connection`, `hyper_connection_mixer` (there is no final norm);
+  - `mlp.gate`, the router, which is bf16 and not quantized;
+  - `mlp.switch_mlp.{gate,up,down}_proj` stacked as [E, out, in];
+  - `shared_expert`, `shared_expert_gate`;
+  - `self_attn.indexer.*`, `ple.*`, and the untied `lm_head`.
+
+  The GPU weights cache is a new `<key>-v4` layout for Qwen4 only. It skips `vision_tower`, `mtp` and `ple_embedding.ngram_embedding.*`. **Check:** `test_weights` with `MLLM_MODEL=…Qwen4…`: every tensor the model reads is present with mlx-lm's shape. The weights cache holds no n-gram tables and is ~19 GB. A hash of a sample of tensors matches Python.
+
+## 2. Memory and budget
+- [ ] KV unit: each full layer holds K/V (2 heads × 256) plus the indexer's raw key and block key (128 + 128 per token). That's ~25 KB per token over 10 layers. **Check:** `test_memory`: `kv_offset` and the new `indexer_offset` ranges are disjoint and fit inside the unit. A write followed by a read through the offsets round-trips. The Qwen3.5 offsets stay byte-identical.
+- [ ] State slot: conv + delta for each linear layer, as today. The n-gram layer adds its short-conv state ((k−1)·dilation = 9 rows × 8192 bf16) and the last 2 tokens. **Check:** `state_units_of` matches a hand count, and `test_memory_fuzz` passes; mirror the Sim if admit/snapshot changes.
+- [ ] Workspace for chunk 1024 × max batch:
+  - the streams, 4 × hidden wide;
+  - the MoE buffers: router logits (fp32), top-8 ids and weights, per-expert row lists, expert outputs;
+  - the indexer's scores and selection;
+  - the n-gram rows (filled by the CPU) and the PLE buffers.
+
+  **Check:** with the Qwen4 spec, nothing allocates after `freeze()` (the existing assert), and the test prints the workspace size.
+- [ ] Budget: `src/budget.h` counts the GPU weights (~19 GB), the ANE's compiled weights (~3.6 GB when ANE prefill is on), and ~25 KB of KV per token. The n-gram tables are file-backed and stay out of the budget. **Check:** `test_budget`: a 64 GB machine gets the expected `max_ctx`, and a 24 GB machine refuses with a message that names the model size.
+
+## 3. GPU kernels and `GpuOps`, one module at a time
+Each check runs the module alone on the dumped input (item 0.3) with the real layer weights. It compares against the fp32 output and needs cos ≥ 0.9999. Where the module is a matmul, it prints the time next to `tools/roofline.py`'s bound. The checks live in `tests/test_qwen4.mm`, one `run_<module>()` per item, each runnable alone through `argv[1]`.
+- [ ] **Hyper-connections** (`GatedResidual` + `_inject`, and the final mixer):
+  - an RMSNorm per 2048-wide group of the streams;
+  - one matmul down to 256 + 4;
+  - `silu(x / 4)`, the up-projection, then `sigmoid`;
+  - the weighted mean over the 4 streams;
+  - `inject = 2·sigmoid(down[256:] / 4)`.
+
+  **Check:** both connections of layers 0 and 3, and the mixer, at 1, 8 and 600 rows.
+- [ ] **Router:** fp32 logits from the bf16 gate, top-8, then a softmax over the picked 8. **Check:** the picked set equals the reference except where a swapped pair's logits are within 1e-3 (count and print those). The weights are within 1e-3.
+- [ ] **Experts:**
+  - decode: gather-qmv over the 8 picked experts per row, for 1–16 rows;
+  - prefill: group the rows by expert and run gather-qmm;
+  - then SwiGLU, the weighted sum, and the shared expert scaled by `sigmoid(shared_expert_gate)`.
+
+  Start from the vendored `affine_gather_qmv` / `affine_gather_qmm_t`. mlx-lm's runs at only ~3 TFLOPS at S=1024, and experts are the GPU's largest share in the ANE split, so this kernel sets prefill speed. **Check:** the `SparseMoeBlock` output of layers 0 and 3 at 1, 8 and 600 rows. Print the decode time next to (active-expert bytes / bandwidth), and the prefill TFLOPS.
+- [ ] **Gated DeltaNet with Qwen4 shapes:** 16 key / 32 value heads of 128, and a `sigmoid` output gate (a new variant of `normalize_and_gate`). **Check:** the output, conv state and recurrent state of layer 0, after one chunk, after 2 chunks, and after each decode step.
+- [ ] **Full attention with Qwen4 shapes:** 16 query / 2 KV heads, head_dim 256, the gate inside `q_proj`, RoPE on 64 of 256 dims with θ = 1e7. Context ≤ 2048, so this is plain causal attention. **Check:** layer 3's `Attention` output and K/V pages on the 600-token prompt, prefill and decode.
+- [ ] **QSA indexer:**
+  - `index_qk_proj`, then the q/k layer norms;
+  - RoPE: queries at their own position, block keys at the block's first token (offset − 3, as in `_update_cache`);
+  - the raw keys go into the pages;
+  - each block key (the mean of 4 raw keys → `k_layernorm` → RoPE) is stored at the block's last row;
+  - scoring is the sum over heads of `relu(q·k)` / √128, over complete blocks only;
+  - the selection is the top 512 blocks plus the query's own partial block.
+
+  **Check:** below 2048 tokens of context nothing is selected. On the 3000-token prompt the selected blocks overlap the reference ≥ 99% for every query (print the near-ties), for prefill rows and decode steps.
+- [ ] **Sparse attention:** decode gathers the selected (k+1)·4 positions from the pages and runs SDPA with the `valid` mask. Prefill uses indexed attention over each query's selection; compare with upstream mlx-lm's `kernels/sparse_attention.py`. **Check:** layer 3 on the 3000-token prompt reaches cos ≥ 0.999, prefill and decode. Time it against dense attention at 3000 and 32k tokens of context (random K/V for 32k).
+- [ ] **N-gram embedding (CPU):**
+  - the hash constants: splitmix64 multipliers, and table sizes that are the first primes after `ngram_vocab_size_base`;
+  - the EOS shift (`_ngram_tokens`) and the XOR-mod hash;
+  - 16 row lookups from the memory-mapped tables, dequantized to bf16.
+
+  **Check:** the constants equal mlx-lm's `_mults` / `_sizes`, and the checkpoint's `layer_multipliers` if it stores one. Hashed row ids match exactly, the EOS sequence included. The embedding reaches cos ≥ 0.9999. A plain C++ test: no GPU, one thread, under 1 s.
+- [ ] **PLE layer (GPU part):**
+  - `key_proj` / `value_proj`;
+  - the grouped `norm_key` / `norm_query`;
+  - the gate: `sign(g)·√max(|g|, 1e-6)`, then a sigmoid;
+  - a depthwise conv (k = 4, dilation 3) over its 9-row state, then SiLU, then the add.
+
+  **Check:** layer 1's `PLELayer` output and conv state, after one chunk, after 2 chunks, and per decode step.
+
+## 4. Layer and stack (GPU)
+- [ ] Qwen4 layer order in `GpuOps`:
+  1. n-gram (layer 1 only);
+  2. `attn_hyper_connection`, then linear or full attention, then inject;
+  3. `mlp_hyper_connection`, then MoE, then inject.
+
+  The embedding is tiled to 4 streams. After the last layer come the mixer and `lm_head`. **Check:** with only layers 0–3 loaded, run the 600-token and 3000-token prompts. Each layer's streams reach cos ≥ 0.999 against the fp32 dump.
+
+## 5. Lanes, engine, caches, chat (GPU)
+- [ ] **N-gram CPU handoff in decode:**
+  - the GPU signals a shared event after sampling;
+  - the CPU hashes and fills the rows for every batch row, then signals back;
+  - the step's command buffer waits only before layer 1.
+
+  **Check:** a lane test with the 4-layer stack: the rows the CPU filled for each step equal the rows for the tokens the GPU picked. Print the wait per step in µs (p50 / p99), with a cold and a warm page cache.
+- [ ] **Prefix cache:** a snapshot holds the n-gram state (short-conv rows plus the last 2 tokens) alongside the linear states. The indexer keys live in the pages, so they're cached already. **Check:** `test_prefix_cache` with the Qwen4 spec: a resumed sequence has the same state bytes and pages as a fresh run of the same tokens.
+- [ ] **Chat template:** still ChatML (`<|im_start|>`/`<|im_end|>`), with `<think>` on by default. New: `enable_thinking`, `reasoning_effort` (`off` conflicts with `enable_thinking=true`), and `preserve_thinking` (default true: past reasoning stays in the history, which fits g17's token history). **Check:** `test_tokenizer`: `encode_chat` ids equal transformers' `apply_chat_template` ids from the checkpoint's jinja, for the 3 chat prompts with thinking on and off.
+- [ ] **Refuse the MTP / speculative path and image input for Qwen4.** **Check:** each exits with one clear message and doesn't crash.
+
+## 6. ANE prefill
+- [ ] **Block builder:** `py/mmmllm/ane.py` builds Qwen4's call A and call B per layer from the real weights. It starts from `tools/ane_moe/build.py`, with the router left out and the slices as decided above. Weights are fp16 dequantized from the 4-bit checkpoint, baked in. A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
+  - the GPU's fp16 emulation (`fp16_range.py`'s `emulated_layer`) and the compiled model agree at cos ≥ 0.9999 on layers 0–3;
+  - `ane_time.swift` gives ≤ 9 ms (A) and ≤ 11 ms (B) at S=1024 for a linear layer;
+  - the build is cached under `<cache>/ane/<model_key>/`.
+- [ ] **Full-attention layer timing**, which the spike didn't measure: call B with q/k/v + indexer at S=1024, and the GPU's share (RoPE, attention over the prefix + chunk, the indexer's top-k once past 2048 tokens). **Check:** both are printed next to the linear layer's, and the pipeline estimate in item 6.4 uses them.
+- [ ] **`AneOps` for Qwen4:** 2 calls per layer with IOSurface I/O, as `src/ane.mm` already does for the 27B. Streams are fp16 IOSurfaces that both units read and write. The GPU reads fp16 inputs and writes its outputs (experts + shared sum, attention or recurrence output) as fp16 for the next ANE call. **Check:**
+  - with layers 0–3, the ANE prefill's streams reach cos ≥ 0.999 vs the fp32 dump, no worse than the GPU path's;
+  - the 3 chat prompts' first tokens equal the GPU path's except at near-ties.
+- [ ] **Pipeline:** two chunks in flight (the g11 scheme), so the ANE runs chunk k's call A/B while the GPU runs chunk k+1's experts and recurrence. Tails under 256 tokens stay on the GPU, as today. **Check:** in `tools/long_ctx.mm`-style timing with all 40 layers, measure prefill tok/s for 4k and 16k prompts, ANE split vs GPU-only, plus the idle time per unit. Target ≥ 1.6×. If it's under 1.3×, write down why and stop here.
+- [ ] **Decode with an ANE prefill running alongside:** **Check:** decode tok/s of a running request while another request's 16k-token prefill runs, ANE split vs GPU-only prefill (the 27B went from 3.3 to 12.1 tok/s).
+
+## 7. Integration (last, heavy: `res run` + the shared heavy lock)
+- [ ] **Bars:** from item 0.4's files: mlx-lm bf16 vs fp32 KL and top-1 on the 3 chat prompts and the 8k prompt. **Check:** the numbers are written here, and the bars are KL ≤ 1.3× those, top-1 ≥ mlx-lm's − 1 point.
+- [ ] **Short context, GPU path:** the 3 chat prompts × 64 tokens, at B = 1 and B = 8, compared with the fp32 logits. **Check:** meets the bars.
+- [ ] **Long context:** an 8k prompt and a 32k prompt, so the indexer selects in both prefill and decode. **Check:** meets the bars over 64 decode tokens.
+- [ ] **ANE prefill:** the same prompts with `--prefill ane`. **Check:** meets the bars, and the speed-up from item 6.4 holds with all 40 layers.
+- [ ] **Speed and memory:** prefill S = 1024 (GPU-only and ANE), decode B = 1 / 8, and decode at 32k and 128k tokens of context, against mlx-lm. Measure GPU-resident memory with the n-gram tables on the CPU. **Check:** a table in `reports/mlx-lm baseline.md`. Any op below ~70% of its roofline bound gets a note.
+- [ ] **Serve:** a multi-turn chat with thinking on, and 8 concurrent requests. **Check:** the `test_server` flows pass with the 35B, and turn 3's TTFT uses the prefix cache.
+
+## Later
+- The MTP head (`mtp.hybrid`, 1 full-attention layer).
+- The vision tower.
+- int8 baked ANE weights (~1.8 GB instead of 3.6).
+- 3/2-bit experts to fit 24 GB machines.
+- Cold experts paged from SSD: needs the routing skew measured first.
