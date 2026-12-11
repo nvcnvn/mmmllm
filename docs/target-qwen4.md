@@ -347,9 +347,12 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   baked ~6.5 s (fp16) / ~6 s (4-bit) a layer cold, 2.75 / 0.4 s warm. The limit is 122 *loaded* programs (not
   compiles); 64 x 2 fits as one program per layer with two procedures (`ane_block procedures` PASS; 122 of 130
   two-procedure programs stay loaded: a program counts once).
-- [ ] **Decision.** Weights-as-inputs (private), baked exact 4-bit, or stay on Core ML; with GPU sharing the matmuls
+- [x] **Decision.** Weights-as-inputs (private), baked exact 4-bit, or stay on Core ML; with GPU sharing the matmuls
   (~285 tok/s *estimate* for a lone 4096 prompt) noted but not built. **Check:** decision with the numbers in ane-private.md; the
-  losing tool code deleted.
+  losing tool code deleted. Done: **the engine stays on Core ML** (user, 2026-12-11): with weights as inputs the
+  private framework gives the 27B no speed over Core ML (83-84 vs 82.5 ms, bit-identical); baked fp16 is 1.5x faster
+  but ~48 GB; exact 4-bit 4.5x slower (tool code deleted). The private framework's baked fp16 blocks stay as group
+  6's fallback.
 
 ### A2. Engine (27B): stopped 2026-12-11
 The user stopped it after A1: through the private framework the 27B block with weights as inputs runs as fast as

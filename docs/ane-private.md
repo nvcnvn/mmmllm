@@ -38,7 +38,8 @@ Sweep at C = 1024 (GB/s of weights, fp16 / int8):
 
 So MLX 4-bit weights can't be used as they are: they need re-quantizing per row (lossy), LUT4 (failed precision
 before), or a reformulation (each 64-input block as its own row of a grouped conv, then a sum; MLX's bias as a
-separate small matmul on block sums). Untested.
+separate small matmul on block sums). The reformulation is exact but 6.5-7× slower than fp16 (below, "Exact MLX
+4-bit, baked").
 
 ## Multi-input requests work
 
@@ -53,7 +54,7 @@ with 3 IOSurface inputs (two [1, 256, 1, 64] activations and a 2-D [384, 256] we
 
 ## The 27B block (target-qwen4.md §A1)
 
-`tools/ane_block.m block S input|fp16|q4 LAYER...` builds the dense block of `py/mmmllm/ane.py` (`_build`'s graph:
+`tools/ane_block.m block S input|fp16 LAYER...` builds the dense block of `py/mmmllm/ane.py` (`_build`'s graph:
 o_proj + residual, RMSNorm as layer_norm over [x, -x], FFN, norm, the layer's projections; Cin ≤ 1024 × Cout ≤ 4096
 pieces) as MIL text in C, from the real Qwen3.6-27B weights in the engine's weights cache, with activations in the
 ANE's [1, C, 1, S] layout. Layers 0 / 1 / 3 / 4 are the kinds none_linear / linear_linear / linear_full /
@@ -100,9 +101,9 @@ are only x and o.
   for the compile and load and deleted right after (the model keeps the file mapped).
 - 64 layers of fp16 would be ~48 GB: a ceiling to compare with, not a route.
 
-### Exact MLX 4-bit, baked
+### Exact MLX 4-bit, baked (deleted from the tool after the decision; the code is in commit 2d0eb15)
 
-`block S q4`: each Cin ≤ 1024 piece becomes a grouped conv (groups = 16) whose row b·np + r is 64-input block b of
+`block S q4` (at 2d0eb15): each Cin ≤ 1024 piece becomes a grouped conv (groups = 16) whose row b·np + r is 64-input block b of
 weight row r: the uint4 data byte-copied from the weights cache, MLX's scale of that block as the row's fp16 scale,
 no offset (the form the compiler takes). The 16 blocks' outputs are summed (slice + add), and MLX's bias is a
 second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones grouped conv). Nothing re-quantized.
@@ -114,14 +115,14 @@ second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones g
 | vs fp16 baked | **6.5-7× slower** | same |
 | compile | 1.5 s / 5.6-6.2 s, blob built in 15-60 ms (a byte copy) | |
 
-- **Exact:** `ane_block q4check 0 1 3 4` (CPU) rebuilds every weight the four blocks compute with, fp16 scale × q +
+- **Exact:** `ane_block q4check 0 1 3 4` (CPU, at 2d0eb15) rebuilds every weight the four blocks compute with, fp16 scale × q +
   fp16 bias, from the emitted blob layout and compares it with MLX's bf16 scale × q + bf16 bias (unrounded, as MLX's
   quantized matmul uses it): 0 of 1.22 G differ. Over all 64 layers, 535 of 751.6 M scales are below fp16's normal
   range (|s| ≤ 7.6e-6) and lose bits as subnormals (error ≤ 3e-8 per scale); every bias and every other scale
   converts exactly.
 - Output vs the fp16-baked block: cos ≥ 0.999990, rel err 2.2e-3 to 6.1e-3 (the fp16-baked weights are rounded,
   these aren't).
-- Memory: `hold 1024 q4` with 8 layers: +0.42 GB a layer of IOKit pageable memory (3.19 → 6.52 GB, back to 3.16 at
+- Memory: `hold 1024 q4` (2d0eb15) with 8 layers: +0.42 GB a layer of IOKit pageable memory (3.19 → 6.52 GB, back to 3.16 at
   unload), twice the 0.216 GB blob; the same reading for fp16 is +0.19 GB IOKit + ~0.5 GB wired a layer. Not the
   0.23 GB hoped for.
 - Why slow: the per-block scale forces each 64-input partial sum out of the conv: a [16 × 4096, S] intermediate per
@@ -155,6 +156,27 @@ second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones g
   indices `ANEFModelProcedures[p]` lists (procedure 1's x is symbol 1), else eval fails. Whether two procedures
   share their baked weights in memory is not measured.
 
+## Decision (2026-12-11): the engine stays on Core ML
+
+| Route | 27B block, S 1024 | ANE memory, 64 layers | first start / later | Verdict |
+|---|---|---|---|---|
+| **Core ML, weights as inputs (today)** | 82.5 ms; ~191 tok/s ANE-only prefill (64 × ~83 ms a 1024 chunk) | none of its own (the GPU dequantizes into surfaces each layer) | coremltools + Python build | **kept** |
+| Weights as inputs, private framework | 83.3-84.4 ms (~9.4 TFLOPS), bit-identical to Core ML | none of its own | ~45 s compile once, then 5-20 ms a program | no speed over Core ML: not worth moving the engine |
+| Baked fp16 | 54-56 ms (~14.3 TFLOPS); ~290 tok/s if it fit | ~0.7 GB a layer, **~48 GB** | ~7 min / ~3 min | doesn't fit beside the GPU's 15 GB of 4-bit weights and the KV cache on 64 GB |
+| Baked exact MLX 4-bit | 370-387 ms (~2 TFLOPS) | ~0.42 GB a layer, ~27 GB | ~6.4 min / ~26 s | 4.5× slower than weights as inputs: lost, tool code deleted |
+
+- On this Mac the private framework gives the 27B no speed over Core ML with weights as inputs (the same graph, the
+  same lowering, bit-identical outputs), so **the engine stays on Core ML** (user, 2026-12-11; A2 stopped, its plan
+  in target-qwen4.md Later). Moving would only have removed coremltools and the Python build step.
+- The private framework's **baked fp16 blocks** (`tools/ane_block.m block S fp16`: runtime `ane_load` / `ane_eval`,
+  surfaces bound by name, the MIL emitter, `compiledModelExists` before `compileWithQoS`) stay as group 6's fallback
+  for Qwen4's calls, where baked weights fit.
+- Not chosen but open: baking only some layers in fp16 saves ~29 ms a layer per 1024 chunk for 0.75 GB each (8 GB:
+  ~10 layers, ~6% faster prefill): poor value against KV-cache memory. A lossy per-row int8 or LUT4 bake was not
+  measured (precision failed before for LUT4).
+- Noted, not built: the GPU taking a share of the block's matmuls while the ANE runs the rest (~285 tok/s
+  *estimate* for a lone 4096 prompt).
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the
@@ -165,8 +187,8 @@ second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones g
 - Test weights must be zero-mean, or a ReLU chain overflows fp16 (the ANE then outputs 0).
 
 ## What it changes
-- **27B prefill** is compute-bound at chunk 1024; its Core ML block reaches ~9.5 TFLOPS against this 17.8 ceiling.
-  [target-qwen4.md](target-qwen4.md) §A measures the 27B block through this framework and moves the engine to it.
-- **Qwen4 (group 6):** the same builder makes calls A and B; int8 or exact 4-bit baked weights cost the same read
-  time per weight, so the smaller form wins once precision passes.
+- **27B prefill**: its block with weights as inputs is ~9.4 TFLOPS through either runtime; baked fp16 reaches ~14.3
+  but can't fit. The engine stays on Core ML (Decision above).
+- **Qwen4 (group 6):** calls A and B are built by `py/mmmllm/ane.py` (Core ML), with `tools/ane_block.m`'s baked fp16
+  blocks as the fallback; exact 4-bit runs 6.5-7× slower than fp16 on the ANE, so it replaces neither.
 - **Decode** stays on the GPU: ~124 GB/s at most, half the GPU's, and a 27B int8 step would take ~0.22 s.

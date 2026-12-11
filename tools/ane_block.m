@@ -3,12 +3,11 @@
 // liftable into src/ (A2).
 // Build: xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework IOKit -framework CoreML -ldl -o ane_block tools/ane_block.m
 // Run:   ./ane_block multi          3 inputs (two [1, C, 1, S] and a 2-D weight), 3 outputs, vs the CPU
-//        ./ane_block block S input|fp16|q4 LAYER... [-c] [-n N]
+//        ./ane_block block S input|fp16 LAYER... [-c] [-n N]
 //            the 27B's dense block for each LAYER (0 none_linear, 1 linear_linear, 3 linear_full, 4 full_linear) at
 //            chunk S, weights as inputs or baked; times N evals; -c compares with Core ML's block (ane.py build),
 //            failing on any difference
-//        ./ane_block hold S input|fp16|q4 LAYER...   all loaded at once: the memory they hold
-//        ./ane_block q4check LAYER...   CPU: the q4 blocks' weights equal MLX's dequant exactly
+//        ./ane_block hold S input|fp16 LAYER...   all loaded at once: the memory they hold
 //        ./ane_block limit N keep|free   compile + load N distinct tiny programs in one process
 //        ./ane_block procedures      one program, two functions (S 32, S 64), each run by procedure index
 #import <CoreML/CoreML.h>
@@ -352,8 +351,8 @@ static float bf16(uint16_t v) {
 // Cin <= 1024 x Cout <= 4096 pieces (4x the unsplit speed). Outputs out_<field>, the Workspace field each fills.
 
 enum { H = 5120, INTER = 17408, HD = 256, NH = 24, NKV = 4, ODIM = 6144 };
-typedef enum { W_INPUT, W_FP16, W_Q4 } Route;
-static const char* kRoute[] = {"input", "fp16", "q4"};
+typedef enum { W_INPUT, W_FP16 } Route;
+static const char* kRoute[] = {"input", "fp16"};
 
 typedef struct { const char* name; NSString* tensor; int layer, N, K; } Mat;  // MLX 4-bit [N, K]
 typedef struct { const char* name; NSString* tensor; int layer, C; bool head; } Gamma;  // head: [1, 1, C, 1]
@@ -409,25 +408,6 @@ static void dequant_row(const Mat* w, int r, _Float16* out) {
         out[i] = (_Float16)(bf16(s[i / 64]) * (float)((q[i / 8] >> (4 * (i % 8))) & 15) + bf16(z[i / 64]));
 }
 
-// Exact MLX 4-bit as the ANE compiler takes it (only a scale per output row; none per 64-input block):
-// rows co .. co + np, inputs ci .. ci + kp of w as a grouped conv's weight [G np, 64] (G = kp / 64), row b * np + r =
-// block b of row co + r: data the 32 bytes MLX stores (nibbles low first, as MILBlob uint4), scale its fp16 scale.
-static void q4_piece(const Mat* w, int co, int np, int ci, int kp, uint8_t* data, _Float16* scale) {
-    const uint8_t* q = tensor(w->layer, [w->tensor stringByAppendingString:@".weight"]);
-    const uint16_t* s = tensor(w->layer, [w->tensor stringByAppendingString:@".scales"]);
-    for (int b = 0; b < kp / 64; b++)
-        for (int r = 0; r < np; r++) {
-            size_t j = (size_t)(co + r) * (w->K / 64) + ci / 64 + b;
-            memcpy(data + ((size_t)b * np + r) * 32, q + j * 32, 32);
-            scale[(size_t)b * np + r] = (_Float16)bf16(s[j]);
-        }
-}
-// MLX's bias of rows co .. co + np as fp16 [np, K / 64], for a conv over x's 64-input block sums
-static void q4_bias(const Mat* w, int co, int np, _Float16* bias) {
-    const uint16_t* z = tensor(w->layer, [w->tensor stringByAppendingString:@".biases"]);
-    for (size_t i = 0; i < (size_t)np * (w->K / 64); i++) bias[i] = (_Float16)bf16(z[(size_t)co * (w->K / 64) + i]);
-}
-
 typedef struct {
     NSMutableString* m;
     NSMutableData* blob;
@@ -464,14 +444,6 @@ static NSString* lin(Graph* g, const Mat* w, NSString* x) {
                          [NSString stringWithFormat:@"x = %@, begin = %@, end = %@", x, CI(m, 0, ci, 0, 0), CI(m, 1, ci + kp, 1, S)]);
         [xs addObject:g->route == W_INPUT ? reshape(m, p, 2, (int[]){kp, S}) : p];
     }
-    NSString* sums = nil;  // q4: x's 64-input block sums [1, K / 64, 1, S], for MLX's bias
-    if (g->route == W_Q4) {
-        void* p;
-        size_t off = blob_add(g->blob, 1, (size_t)K * 2, &p);
-        for (int i = 0; i < K; i++) ((_Float16*)p)[i] = 1;
-        NSString* ones = cst(m, T4(K / 64, 64, 1, 1), blobfile(off));
-        sums = conv(g, ones, x, K / 64, K / 64);
-    }
     NSMutableArray* cols = [NSMutableArray array];
     for (int co = 0; co < N; co += 4096) {
         int np = MIN(4096, N - co);
@@ -483,7 +455,7 @@ static NSString* lin(Graph* g, const Mat* w, NSString* x) {
                 NSString* wp = op(m, T2(np, kp), @"slice_by_index", [NSString stringWithFormat:@"x = w_%s, begin = %@, end = %@",
                                   w->name, CI(m, co, ci), CI(m, co + np, ci + kp)]);
                 y = matmul(m, wp, xs[k], np, S);
-            } else if (g->route == W_FP16) {
+            } else {
                 void* p;
                 size_t off = blob_add(g->blob, 1, (size_t)np * kp * 2, &p);
                 _Float16* row = malloc((size_t)w->K * 2);
@@ -493,32 +465,8 @@ static NSString* lin(Graph* g, const Mat* w, NSString* x) {
                 }
                 free(row);
                 y = conv(g, cst(m, T4(np, kp, 1, 1), blobfile(off)), xs[k], np, 1);
-            } else {
-                // exact MLX 4-bit: a grouped conv whose row b * np + r is 64-input block b of row co + r (uint4 data
-                // as stored, its scale), then the G blocks' outputs summed (slice + add: 3.8x faster than reshape +
-                // reduce_sum over [1, G, np, S])
-                int G = kp / 64;
-                void *pd, *ps;
-                size_t od = blob_add(g->blob, 11, (size_t)G * np * 32, &pd), os = blob_add(g->blob, 1, (size_t)G * np * 2, &ps);
-                q4_piece(w, co, np, ci, kp, pd, ps);
-                NSString* W = op(m, T4(G * np, 64, 1, 1), @"constexpr_blockwise_shift_scale", [NSString stringWithFormat:
-                    @"data = tensor<uint4, [%d, 64, 1, 1]>(%@), scale = %@(%@)", G * np, blobfile(od), T4(G * np, 1, 1, 1), blobfile(os)]);
-                NSString* all = conv(g, W, xs[k], G * np, G);
-                y = nil;
-                for (int b = 0; b < G; b++) {
-                    NSString* part = op(m, T4(1, np, 1, S), @"slice_by_index", [NSString stringWithFormat:@"x = %@, begin = %@, end = %@",
-                                        all, CI(m, 0, b * np, 0, 0), CI(m, 1, (b + 1) * np, 1, S)]);
-                    y = y ? op(m, T4(1, np, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", y, part]) : part;
-                }
             }
             acc = acc ? op(m, g->route == W_INPUT ? T2(np, S) : T4(1, np, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", acc, y]) : y;
-        }
-        if (g->route == W_Q4) {  // + MLX's bias: sum over blocks b of bias[o, b] * (sum of x over block b)
-            void* p;
-            size_t off = blob_add(g->blob, 1, (size_t)np * (K / 64) * 2, &p);
-            q4_bias(w, co, np, p);
-            NSString* bias = conv(g, cst(m, T4(np, K / 64, 1, 1), blobfile(off)), sums, np, 1);
-            acc = op(m, T4(1, np, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", acc, bias]);
         }
         [cols addObject:acc];
     }
@@ -612,8 +560,8 @@ static float frand(void) {  // deterministic [-1, 1): the same inputs in every r
     return (float)(g_rng >> 40) / (float)(1 << 23) - 1.0f;
 }
 
-// System-wide wired memory (the ANE's weights are wired by the kernel; aned's own memory isn't readable without root
-// beyond its RSS), this process's footprint, aned's RSS
+// System-wide wired, IOKit pageable (where a loaded ANE program's memory shows), anonymous and file-backed memory;
+// this process's footprint; aned's RSS (footprint / vmmap of aned need root)
 static void mem(const char* when) {
     vm_statistics64_data_t v;
     mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
@@ -691,7 +639,7 @@ static NSDictionary* coreml_outputs(const Block* b, int S, const float* x, const
 }
 
 // One block: build its MIL (route), compile + load, fill inputs (the same in every run), time `iters` evals, then
-// compare each output with Core ML's (compare) and with the saved outputs of the fp16-baked route (q4).
+// compare each output with Core ML's (compare).
 static int run_block1(int layer, int S, Route route, bool compare, int iters, Ane** keep);
 static int run_block(int layer, int S, Route route, bool compare, int iters, Ane** keep) {
     @autoreleasepool { return run_block1(layer, S, route, compare, iters, keep); }
@@ -757,8 +705,6 @@ static int run_block1(int layer, int S, Route route, bool compare, int iters, An
         size_t n = [k->out_attr[i][@"Channels"] unsignedLongValue] * [k->out_attr[i][@"Width"] unsignedLongValue];
         NSMutableData* got = [NSMutableData dataWithLength:n * 4];
         ane_get(k, name.UTF8String, got.mutableBytes);
-        NSString* save = [NSString stringWithFormat:@"/Volumes/T5/cache/mllm/ane-a1/out_L%d_S%d_%s_%@.bin", layer, S, kRoute[route], field];
-        [got writeToFile:save atomically:NO];
         printf("  %-5s", field.UTF8String);
         if (ref[field]) {  // the same graph, lowered the same: any difference fails
             double e = rel_err(got.bytes, [ref[field] bytes], n), c = cosine(got.bytes, [ref[field] bytes], n);
@@ -767,10 +713,6 @@ static int run_block1(int layer, int S, Route route, bool compare, int iters, An
         } else if (compare) {
             printf("  FAIL: no Core ML output for it");
             bad = 1;
-        }
-        if (route == W_Q4) {
-            NSData* f = [NSData dataWithContentsOfFile:[save stringByReplacingOccurrencesOfString:@"_q4_" withString:@"_fp16_"]];
-            if (f.length == n * 4) printf("  vs fp16 baked: rel err %.2e cos %.6f", rel_err(got.bytes, f.bytes, n), cosine(got.bytes, f.bytes, n));
         }
         printf("\n");
     }
@@ -782,10 +724,7 @@ static int run_block1(int layer, int S, Route route, bool compare, int iters, An
     return bad;
 }
 
-// The q4 route's weights, checked on the CPU: the weight the block computes with, fp16 scale x q (grouped conv) +
-// fp16 bias (block-sum conv), equals MLX's dequant bf16 scale x q + bf16 bias exactly in fp32 (as MLX's quantized
-// matmul uses it, unrounded), for every element of every matrix of the given layers' blocks; and every scale and
-// bias in all 64 layers converts bf16 -> fp16 exactly.
+
 // Two functions (S 32 and S 64) in one program, run by procedure index: one program can serve both chunk sizes. Each
 // procedure has its own NetworkStatusList entry, and the request's input / output indices are the symbol indices
 // ANEFModelProcedures lists for it (procedure 1's x is symbol 1, not 0), else eval fails.
@@ -854,74 +793,14 @@ static int limit(int n, bool keep) {
     return i < n;
 }
 
-static int q4check(int n, char** layers) {
-    if (!weights_open()) { fprintf(stderr, "no weights cache at %s\n", WEIGHTS.UTF8String); return 1; }
-    size_t inexact = 0, total = 0, tiny = 0;
-    double worst = 0, largest = 0;
-    for (int l = 0; l < 64; l++) {
-        Block b = block_of(l);
-        for (int i = 0; i < b.nmat; i++)
-            for (int t = 0; t < 2; t++) {
-                const uint16_t* v = tensor(b.mat[i].layer, [b.mat[i].tensor stringByAppendingString:t ? @".biases" : @".scales"]);
-                for (size_t j = 0; j < (size_t)b.mat[i].N * b.mat[i].K / 64; j++, total++) {
-                    float f = bf16(v[j]), h = (float)(_Float16)f;
-                    if (h == f) continue;
-                    inexact++, worst = fmax(worst, fabs(h - f)), largest = fmax(largest, fabs(f));
-                    tiny += fabs(f) < 0x1p-14;
-                    if (inexact <= 3) printf("  layer %d %s %s: %g -> %g\n", b.mat[i].layer, b.mat[i].tensor.UTF8String, t ? "bias" : "scale", f, h);
-                }
-            }
-    }
-    printf("scales and biases, 64 layers: %zu of %zu not exact in fp16 (%zu below fp16's normal range; largest such value "
-           "%.3g, largest error %.3g)\n", inexact, total, tiny, largest, worst);
-    int bad = inexact > tiny;  // fp16 subnormal scales: recorded, the limit of fp16 scales
-    for (int a = 0; a < n; a++) {
-        Block b = block_of(atoi(layers[a]));
-        size_t diff = 0, count = 0;
-        for (int i = 0; i < b.nmat; i++) {
-            const Mat* w = &b.mat[i];
-            int K = w->K, B = K / 64;
-            const uint32_t* q = tensor(w->layer, [w->tensor stringByAppendingString:@".weight"]);
-            const uint16_t* s = tensor(w->layer, [w->tensor stringByAppendingString:@".scales"]);
-            const uint16_t* z = tensor(w->layer, [w->tensor stringByAppendingString:@".biases"]);
-            for (int co = 0; co < w->N; co += 4096) {
-                int np = MIN(4096, w->N - co);
-                _Float16* bias = malloc((size_t)np * B * 2);
-                q4_bias(w, co, np, bias);
-                for (int ci = 0; ci < K; ci += 1024) {
-                    int kp = MIN(1024, K - ci);
-                    uint8_t* data = malloc((size_t)kp / 64 * np * 32);
-                    _Float16* scale = malloc((size_t)kp / 64 * np * 2);
-                    q4_piece(w, co, np, ci, kp, data, scale);
-                    for (int r = 0; r < np; r++)
-                        for (int k = 0; k < kp; k++, count++) {
-                            size_t o = co + r, in = ci + k, row = (size_t)(k / 64) * np + r;
-                            float ane = (float)scale[row] * (float)((data[row * 32 + (k % 64) / 2] >> (4 * (k & 1))) & 15) +
-                                        (float)bias[(size_t)r * B + in / 64];
-                            float mlx = bf16(s[o * B + in / 64]) * (float)((q[(o * K + in) / 8] >> (4 * (in % 8))) & 15) + bf16(z[o * B + in / 64]);
-                            diff += ane != mlx;
-                        }
-                    free(data); free(scale);
-                }
-                free(bias);
-            }
-        }
-        printf("%s (layer %s): %zu of %zu weights differ from MLX's dequant\n", b.kind, layers[a], diff, count);
-        bad |= diff > 0;
-    }
-    printf(bad ? "FAIL\n" : "PASS\n");
-    return bad;
-}
-
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "multi")) return multi();
-        if (argc > 1 && !strcmp(argv[1], "q4check")) return q4check(argc - 2, argv + 2);
         if (argc > 1 && !strcmp(argv[1], "procedures")) return procedures();
         if (argc > 3 && !strcmp(argv[1], "limit")) return limit(atoi(argv[2]), !strcmp(argv[3], "keep"));
         if (argc > 4 && !strcmp(argv[1], "block")) {  // block S route layer... [-c] [-n iters]
             int S = atoi(argv[2]), bad = 0, iters = 11;
-            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : !strcmp(argv[3], "q4") ? W_Q4 : W_INPUT;
+            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : W_INPUT;
             bool compare = false;
             for (int i = 4; i < argc; i++) {
                 if (!strcmp(argv[i], "-c")) compare = true;
@@ -935,7 +814,7 @@ int main(int argc, char** argv) {
         }
         if (argc > 4 && !strcmp(argv[1], "hold")) {  // hold S route layer...: all loaded at once, for the memory they take
             int S = atoi(argv[2]), n = 0;
-            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : !strcmp(argv[3], "q4") ? W_Q4 : W_INPUT;
+            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : W_INPUT;
             Ane* ks[64];
             mem("start");
             for (int i = 4; i < argc && n < 64; i++)
