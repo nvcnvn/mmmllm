@@ -339,37 +339,27 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   (~285 tok/s *estimate* for a lone 4096 prompt) noted but not built. **Check:** decision with the numbers in ane-private.md; the
   losing tool code deleted.
 
-### A2. Engine (27B)
-- [ ] **MIL builder in C++** (`src/ane_mil.*`): block graph text + weight blob (MILBlob v2 headers) for the 4 kinds
-  from `ModelSpec`, the route chosen in A1. **Check:** a unit test compiles a small block (0.8B shapes) and matches a
-  CPU reference.
-- [ ] **AneOps on the private framework.** Same interface (`prepare_inputs`, `apply_weights`, two surface sets) so
-  PrefillLane doesn't change; surfaces sized from `modelAttributes` (plane padding); baked route: no dequant step.
-  **Check:** test_ane passes as today (0.8B: K/V/state cos vs GPU >= 0.9952; two in flight bit-exact; greedy = golden
-  up to the first exact tie).
-- [ ] **test_ane at 27B, part c** (cos 0.63 on main before this work). **Check:** passes, or the cause is written down
-  with a smallest reproduction.
-- [ ] **Memory budget.** Baked weights (if chosen) counted in `src/budget.h` with the arena / max_ctx shrinking as
-  today. **Check:** 27B peak memory recorded; the budget test covers the ANE share.
-- [ ] **Fallback.** Framework missing, compile or load failure -> GPU prefill, one warning line. **Check:** a test
-  that forces the failure (env var) gets GPU prefill and the same tokens.
-- [ ] **Delete the Core ML path.** `py/mmmllm/ane.py` build, the `mmmllm[ane]` extra and coremltools, the CoreML link,
-  docs that name them (README, architecture.md, target-27b.md §5 note). **Check:** clean build without CoreML; `pip
-  install mmmllm` has no ane extra; `--prefill ane` works from a fresh weights cache.
-- [ ] **27B bench.** **Check:** `mllm bench` prompt 1024 / 4096 tok/s, decode with a 2048 prefill alongside, peak
-  memory, vs the baseline above, interleaved with GPU prefill; `mmmllm compare` still bit-exact on the GPU path.
+### A2. Engine (27B): stopped 2026-12-11
+The user stopped it after A1: through the private framework the 27B block with weights as inputs runs as fast as
+on Core ML (83-84 vs 82.5 ms), and the faster baked fp16 (~55 ms) doesn't fit (~48 GB). Moving the engine would only
+remove coremltools and the Python build step. The plan is in Later.
 
 ## 6. ANE prefill
-- [ ] **Block builder:** the A2 MIL builder (C++, private framework) builds Qwen4's call A and call B per layer from the real weights. The graph is `tools/ane_moe/build.py`'s, with the router left out and the slices as decided above. Weights baked as A1 decides (fp16 dequantized from the 4-bit checkpoint, or exact 4-bit). A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
+- [ ] **Block builder:** `py/mmmllm/ane.py` builds Qwen4's call A and call B per layer from the real weights. It starts from `tools/ane_moe/build.py`, with the router left out and the slices as decided above. Weights are fp16 dequantized from the 4-bit checkpoint, baked in. If Core ML's calls miss the times below, the private framework's fp16-baked blocks are the fallback (`tools/ane_block.m`, A1: ~14.3 TFLOPS on the 27B block). A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
   - the GPU's fp16 emulation (`fp16_range.py`'s `emulated_layer`) and the compiled model agree at cos ≥ 0.9999 on layers 0–3;
-  - ≤ 9 ms (A) and ≤ 11 ms (B) at S=1024 for a linear layer;
-  - compile and load time recorded (A1's compile item says whether it needs a cache).
+  - `ane_time.swift` gives ≤ 9 ms (A) and ≤ 11 ms (B) at S=1024 for a linear layer;
+  - the build is cached under `<cache>/ane/<model_key>/`.
 - [ ] **Full-attention layer timing**, which the spike didn't measure: call B with q/k/v + indexer at S=1024, and the GPU's share (RoPE, attention over the prefix + chunk, the indexer's top-k once past 2048 tokens). **Check:** both are printed next to the linear layer's, and the pipeline estimate in item 6.4 uses them.
 - [ ] **`AneOps` for Qwen4:** 2 calls per layer with IOSurface I/O, as `src/ane.mm` already does for the 27B. Streams are fp16 IOSurfaces that both units read and write. The GPU reads fp16 inputs and writes its outputs (experts + shared sum, attention or recurrence output) as fp16 for the next ANE call. **Check:**
   - with layers 0–3, the ANE prefill's streams reach cos ≥ 0.999 vs the fp32 dump, no worse than the GPU path's;
   - the 3 chat prompts' first tokens equal the GPU path's except at near-ties.
 - [ ] **Pipeline:** two chunks in flight (the g11 scheme), so the ANE runs chunk k's call A/B while the GPU runs chunk k+1's experts and recurrence. Tails under 256 tokens stay on the GPU, as today. **Check:** in `tools/long_ctx.mm`-style timing with all 40 layers, measure prefill tok/s for 4k and 16k prompts, ANE split vs GPU-only, plus the idle time per unit. Target ≥ 1.6×. If it's under 1.3×, write down why and stop here.
 - [ ] **Decode with an ANE prefill running alongside:** **Check:** decode tok/s of a running request while another request's 16k-token prefill runs, ANE split vs GPU-only prefill (the 27B went from 3.3 to 12.1 tok/s).
+- [ ] **Routing histogram** (decides "some routed experts baked on the ANE" in Later; user, 2026-12-11): expert hit
+  counts per layer from the GPU router on chat0..2, p1024 and long4k, all 40 layers (heavy lock, `res run`).
+  **Check:** per layer, the share of routed tokens the top 8 / 16 / 32 experts take, and how much the top set
+  changes between prompts. If the top 16 take >= 30% in most layers and the ANE has idle time in the pipeline
+  (item 6.4), move that Later item into this group with its numbers; else write the numbers there and leave it.
 
 ## 7. Integration (last, heavy: `res run` + the shared heavy lock)
 - [x] **Bars** (item 0.4, teacher-forced, mlx-lm bf16 vs fp32, full-vocabulary KL / top-64 + bucket KL):
@@ -402,7 +392,8 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
 ## Later
 - The MTP head (`mtp.hybrid`, 1 full-attention layer).
 - The vision tower, its encoder on the ANE through the A2 builder (shared with the 27B's, which the engine also leaves out); needs image input on the GPU first, mlx-vlm as the reference.
-- Some routed experts baked on the ANE in its idle time: int8 reads ~124 GB/s, so all 256 of a layer take ~6.5 ms (ane-private.md); memory decides (32 GB for all). Needs the routing histogram (as the SSD item).
+- Some routed experts baked on the ANE in fp16: ~6.3 MB each, the hottest 16 per layer ~4 GB and ~0.8 ms of reads per layer (ane-private.md). Waits for item 6's routing histogram, and for the ANE to have idle time: the spike measured ANE ~18-20 ms against GPU ~17 ms per layer.
+- The engine on the private framework (A2, stopped): MIL built in C++, no coremltools or Python build step, one builder for the 27B and Qwen4. No speed gain for the 27B with weights as inputs (A1).
 - int8 baked ANE weights (~1.8 GB instead of 3.6).
 - 3/2-bit experts to fit 24 GB machines.
 - Cold experts paged from SSD: needs the routing skew measured first.
