@@ -100,6 +100,37 @@ are only x and o.
   for the compile and load and deleted right after (the model keeps the file mapped).
 - 64 layers of fp16 would be ~48 GB: a ceiling to compare with, not a route.
 
+### Exact MLX 4-bit, baked
+
+`block S q4`: each Cin ≤ 1024 piece becomes a grouped conv (groups = 16) whose row b·np + r is 64-input block b of
+weight row r: the uint4 data byte-copied from the weights cache, MLX's scale of that block as the row's fp16 scale,
+no offset (the form the compiler takes). The 16 blocks' outputs are summed (slice + add), and MLX's bias is a
+second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones grouped conv). Nothing re-quantized.
+
+| | S 512 | S 1024 |
+|---|---|---|
+| none_linear | 42.2 ms | 84.3 ms |
+| linear_linear / linear_full / full_linear | 184-190 ms | 370-387 ms (~2.07 TFLOPS) |
+| vs fp16 baked | **6.5-7× slower** | same |
+| compile | 1.5 s / 5.6-6.2 s, blob built in 15-60 ms (a byte copy) | |
+
+- **Exact:** `ane_block q4check 0 1 3 4` (CPU) rebuilds every weight the four blocks compute with, fp16 scale × q +
+  fp16 bias, from the emitted blob layout and compares it with MLX's bf16 scale × q + bf16 bias (unrounded, as MLX's
+  quantized matmul uses it): 0 of 1.22 G differ. Over all 64 layers, 535 of 751.6 M scales are below fp16's normal
+  range (|s| ≤ 7.6e-6) and lose bits as subnormals (error ≤ 3e-8 per scale); every bias and every other scale
+  converts exactly.
+- Output vs the fp16-baked block: cos ≥ 0.999990, rel err 2.2e-3 to 6.1e-3 (the fp16-baked weights are rounded,
+  these aren't).
+- Memory: `hold 1024 q4` with 8 layers: +0.42 GB a layer of IOKit pageable memory (3.19 → 6.52 GB, back to 3.16 at
+  unload), twice the 0.216 GB blob; the same reading for fp16 is +0.19 GB IOKit + ~0.5 GB wired a layer. Not the
+  0.23 GB hoped for.
+- Why slow: the per-block scale forces each 64-input partial sum out of the conv: a [16 × 4096, S] intermediate per
+  piece, 16× the output, written and read back. Summing it with `reshape` to [1, 16, np, S] + `reduce_sum` was 3.8×
+  slower still (162 ms for none_linear at S 512).
+- A LUT per (row, 64-input block) holding the 16 values s·q + b (fp16-rounded, 1 byte a weight) would run at baked
+  speed, but the compiler rejects LUT blocks along the input axis (`InvalidMILProgram`); the same op with a LUT per
+  16 rows compiles and runs at 6.9 ms (fp16-baked speed). So no exact or fp16-exact 4-bit form runs fast.
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the

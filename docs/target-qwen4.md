@@ -331,12 +331,14 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   wired memory per layer (`footprint` / `vmmap` of the process and `aned`). Done: 27.3-27.9 / 54.2-56.2 ms at S 512 /
   1024 (~14.3 TFLOPS, 1.5-1.7x weights as inputs), bit-identical to Core ML; memory: the process holds no copy, aned
   RSS flat, system wired +0.47 GB a layer (noisy; aned unreadable without root).
-- [ ] **Exact MLX 4-bit, baked.** The compiler takes only per-row scales: each 64-input block becomes a row of a
+- [x] **Exact MLX 4-bit, baked.** The compiler takes only per-row scales: each 64-input block becomes a row of a
   grouped conv (uint4 data, per-row fp16 scale, no offset), the groups are summed, and MLX's bias is a separate
   [Cout, Cin/64] matmul on the input's 64-blocks' sums. Weights come from the weights cache unchanged (no
   re-quantizing). If it holds, it also replaces Qwen4's fp16 baked weights (3.6 -> ~1 GB). **Check:** a small unit test: the block's dequantized weight equals MLX's dequant exactly (CPU);
   the 27B block's output vs the fp16-baked block (same tolerance as above); time; wired memory per layer (expect
-  ~0.23 GB, the 4-bit size).
+  ~0.23 GB, the 4-bit size). Done, loses: exact (`ane_block q4check`: 0 of 1.22 G weights
+  differ; 535 of 751 M scales are fp16 subnormals, error <= 3e-8), cos >= 0.99999 vs fp16 baked, but 184-190 / 370-387
+  ms at S 512 / 1024, 6.5-7x slower than fp16 baked (the per-block partial sums leave the conv); ~0.42 GB a layer.
 - [ ] **Compile and load cost.** Per block kind with weights as inputs; per layer when baked (64 layers); whether a
   second process reuses compiled programs (aned cache) and how long a warm load takes; the ~119-compiles-per-process
   limit against 64 layers x 2 chunk sizes. **Check:** numbers recorded; a route that needs > 119 compiles has a
