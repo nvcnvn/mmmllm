@@ -302,11 +302,68 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
   - Image input was already refused for every model: the server accepts only text parts, and the CLI takes text.
   - Behind those, `DecodeLane` and `PrefillLane` throw too, so library users are covered.
 
+## A. Shared ANE backend: the private framework (the 27B first, then group 6)
+
+Decided 2026-12-11 (user: one ANE subsystem for both models). The ANE backend moves from Core ML to the private
+framework ([ane-private.md](ane-private.md): ~124 GB/s weight reads, 17.8 TFLOPS against Core ML's best 14.4): MIL
+and weight blobs built in C++ at load time, no coremltools. The 27B gets it first, since its engine path exists and
+has a baseline; group 6 then builds Qwen4's calls A and B with the same builder instead of `py/mmmllm/ane.py`. Today: `src/ane.mm` (Core ML, every weight an input, the GPU dequantizes 4-bit -> fp16 surfaces
+per layer), blocks from `py/mmmllm/ane.py` (`_build`: 4 kinds x S 512 / 1024, Cin <= 1024 x Cout <= 4096 pieces).
+Baseline (27B, M4 Pro): block 82.5 ms at S 1024 (~9.5 TFLOPS); `mllm bench` prompt 1024 / 4096: 157 / 191 tok/s vs
+GPU 136 / 131; decode with a 2048 prefill alongside 12.1 tok/s; peak 19.7-19.9 GB.
+All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a time. Measured numbers go in
+[ane-private.md](ane-private.md); losing routes are deleted, not kept as flags.
+
+### A1. Measure (tools only, no engine change)
+- [ ] **Multi-input requests.** maderix/ANE reports error 0x1D for requests with more than one input and packs all
+  inputs into one. The 27B block has ~15 inputs (x, o, weight matrices, norm scales). **Check:** a tool evaluates a
+  graph with 3+ IOSurface inputs (and 2+ outputs) through `_ANERequest` and matches a CPU reference; if it fails, the
+  packing that works, with its cost.
+- [ ] **27B block, weights as inputs, through the private framework.** MIL text generated in C++ (a port of `_build`'s
+  graph: same pieces, RMSNorm as layer_norm over [x, -x], same outputs) for the 4 kinds at S 512 / 1024, Qwen3.6-27B
+  shapes. **Check:** on the same random inputs, output vs the Core ML block from `ane.py build` (max rel err and cos
+  per output, fp16-level); time per block vs 47.4 / 82.5 ms at S 512 / 1024.
+- [ ] **Same block, baked fp16 weights** (the ceiling for this graph; one layer's ~730 MiB). **Check:** time; ANE
+  wired memory per layer (`footprint` / `vmmap` of the process and `aned`).
+- [ ] **Exact MLX 4-bit, baked.** The compiler takes only per-row scales: each 64-input block becomes a row of a
+  grouped conv (uint4 data, per-row fp16 scale, no offset), the groups are summed, and MLX's bias is a separate
+  [Cout, Cin/64] matmul on the input's 64-blocks' sums. Weights come from the weights cache unchanged (no
+  re-quantizing). If it holds, it also replaces Qwen4's fp16 baked weights (3.6 -> ~1 GB). **Check:** a small unit test: the block's dequantized weight equals MLX's dequant exactly (CPU);
+  the 27B block's output vs the fp16-baked block (same tolerance as above); time; wired memory per layer (expect
+  ~0.23 GB, the 4-bit size).
+- [ ] **Compile and load cost.** Per block kind with weights as inputs; per layer when baked (64 layers); whether a
+  second process reuses compiled programs (aned cache) and how long a warm load takes; the ~119-compiles-per-process
+  limit against 64 layers x 2 chunk sizes. **Check:** numbers recorded; a route that needs > 119 compiles has a
+  workaround (e.g. one model, several procedures; or chunk 512 via padding to 1024).
+- [ ] **Decision.** Weights-as-inputs (private), baked exact 4-bit, or stay on Core ML; with GPU sharing the matmuls
+  (~285 tok/s *estimate* for a lone 4096 prompt) noted but not built. **Check:** decision with the numbers in ane-private.md; the
+  losing tool code deleted.
+
+### A2. Engine (27B)
+- [ ] **MIL builder in C++** (`src/ane_mil.*`): block graph text + weight blob (MILBlob v2 headers) for the 4 kinds
+  from `ModelSpec`, the route chosen in A1. **Check:** a unit test compiles a small block (0.8B shapes) and matches a
+  CPU reference.
+- [ ] **AneOps on the private framework.** Same interface (`prepare_inputs`, `apply_weights`, two surface sets) so
+  PrefillLane doesn't change; surfaces sized from `modelAttributes` (plane padding); baked route: no dequant step.
+  **Check:** test_ane passes as today (0.8B: K/V/state cos vs GPU >= 0.9952; two in flight bit-exact; greedy = golden
+  up to the first exact tie).
+- [ ] **test_ane at 27B, part c** (cos 0.63 on main before this work). **Check:** passes, or the cause is written down
+  with a smallest reproduction.
+- [ ] **Memory budget.** Baked weights (if chosen) counted in `src/budget.h` with the arena / max_ctx shrinking as
+  today. **Check:** 27B peak memory recorded; the budget test covers the ANE share.
+- [ ] **Fallback.** Framework missing, compile or load failure -> GPU prefill, one warning line. **Check:** a test
+  that forces the failure (env var) gets GPU prefill and the same tokens.
+- [ ] **Delete the Core ML path.** `py/mmmllm/ane.py` build, the `mmmllm[ane]` extra and coremltools, the CoreML link,
+  docs that name them (README, architecture.md, target-27b.md §5 note). **Check:** clean build without CoreML; `pip
+  install mmmllm` has no ane extra; `--prefill ane` works from a fresh weights cache.
+- [ ] **27B bench.** **Check:** `mllm bench` prompt 1024 / 4096 tok/s, decode with a 2048 prefill alongside, peak
+  memory, vs the baseline above, interleaved with GPU prefill; `mmmllm compare` still bit-exact on the GPU path.
+
 ## 6. ANE prefill
-- [ ] **Block builder:** `py/mmmllm/ane.py` builds Qwen4's call A and call B per layer from the real weights. It starts from `tools/ane_moe/build.py`, with the router left out and the slices as decided above. Weights are fp16 dequantized from the 4-bit checkpoint, baked in. A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
+- [ ] **Block builder:** the A2 MIL builder (C++, private framework) builds Qwen4's call A and call B per layer from the real weights. The graph is `tools/ane_moe/build.py`'s, with the router left out and the slices as decided above. Weights baked as A1 decides (fp16 dequantized from the 4-bit checkpoint, or exact 4-bit). A full-attention layer's call B emits q (with the gate), k, v and the indexer's q/k. **Check:**
   - the GPU's fp16 emulation (`fp16_range.py`'s `emulated_layer`) and the compiled model agree at cos ≥ 0.9999 on layers 0–3;
-  - `ane_time.swift` gives ≤ 9 ms (A) and ≤ 11 ms (B) at S=1024 for a linear layer;
-  - the build is cached under `<cache>/ane/<model_key>/`.
+  - ≤ 9 ms (A) and ≤ 11 ms (B) at S=1024 for a linear layer;
+  - compile and load time recorded (A1's compile item says whether it needs a cache).
 - [ ] **Full-attention layer timing**, which the spike didn't measure: call B with q/k/v + indexer at S=1024, and the GPU's share (RoPE, attention over the prefix + chunk, the indexer's top-k once past 2048 tokens). **Check:** both are printed next to the linear layer's, and the pipeline estimate in item 6.4 uses them.
 - [ ] **`AneOps` for Qwen4:** 2 calls per layer with IOSurface I/O, as `src/ane.mm` already does for the 27B. Streams are fp16 IOSurfaces that both units read and write. The GPU reads fp16 inputs and writes its outputs (experts + shared sum, attention or recurrence output) as fp16 for the next ANE call. **Check:**
   - with layers 0–3, the ANE prefill's streams reach cos ≥ 0.999 vs the fp32 dump, no worse than the GPU path's;
@@ -344,7 +401,8 @@ Each check runs the module alone on the dumped input (item 0.3) with the real la
 
 ## Later
 - The MTP head (`mtp.hybrid`, 1 full-attention layer).
-- The vision tower.
+- The vision tower, its encoder on the ANE through the A2 builder (shared with the 27B's, which the engine also leaves out); needs image input on the GPU first, mlx-vlm as the reference.
+- Some routed experts baked on the ANE in its idle time: int8 reads ~124 GB/s, so all 256 of a layer take ~6.5 ms (ane-private.md); memory decides (32 GB for all). Needs the routing histogram (as the SSD item).
 - int8 baked ANE weights (~1.8 GB instead of 3.6).
 - 3/2-bit experts to fit 24 GB machines.
 - Cold experts paged from SSD: needs the routing skew measured first.

@@ -1,0 +1,57 @@
+# The ANE through its private framework
+
+What the ANE can do on this M4 Pro when driven directly (`AppleNeuralEngine.framework`: `_ANEInMemoryModel`,
+`_ANERequest`, IOSurface I/O; no Core ML), measured 2026-12-11 with `tools/ane_private_bw.m` (usage in its header).
+The API follows github.com/maderix/ANE (cloned in `/Volumes/T5/Codes/maderix-ANE`, a reference only). Every timing below passed a CPU
+check of the ANE's output (rel err ≤ 1e-2); all under the heavy lock.
+
+## Results
+
+Test graph: a chain of L baked 1×1 convs (C × C) with ReLU between, input [1, C, 1, S] fp16. Median of 21 evals.
+
+| | Result |
+|---|---|
+| Weight read, fp16 | **~124 GB/s** (62 G weights/s) from 134 MB per call up; 3.2× the 39 GB/s measured through Core ML (`tools/ane_bench.py`) |
+| Weight read, int8 (per-row scale) | same time per *byte* as fp16: ~124 G weights/s |
+| Weight read, uint4 (per-row scale + zero point) | same time per *weight* as int8: ~132 G weights/s (66 GB/s of 4-bit). Below 8 bits buys memory, not speed |
+| Old 39 GB/s | the 4096 × 4096 unsplit shape, not Core ML: the same graph here gives 39.1. 1024- and 2048-wide read at 117-125 |
+| Several models in flight (2, 4) | 123-127 GB/s in total: one ceiling, no gain |
+| Per-call cost | ~0.1 ms (fit of time vs bytes at S = 1) |
+| Compute | **17.8 TFLOPS** fp16 at C = 1024, S = 256 (Core ML's best here was 14.4, on other graphs: not yet the same graph) |
+| Compute-bound from | fp16 S ≈ 140 tokens per weight read; int8 / uint4 S ≈ 70 |
+
+Sweep at C = 1024 (GB/s of weights, fp16 / int8):
+
+| L (fp16 MB) | S = 1 | S = 32 | S = 64 | S = 256 |
+|---|---|---|---|---|
+| 2 (4) | 31 / 17 | 39 / 20 | 34 / 20 | 24 / 13 |
+| 8 (17) | 63 / 53 | 73 / 55 | 84 / 53 | 48 / 12 |
+| 32 (67) | 110 / 95 | 109 / 94 | 109 / 92 | 65 / 32 |
+| 128 (268) | 125 / 119 | 124 / 118 | 125 / 120 | 69 / 33 (17.8 / 16.9 TFLOPS) |
+
+## What the compiler accepts (ANECCompile, coremltools-made MIL fed to the private compiler)
+
+| Weight form | ANE |
+|---|---|
+| fp16 const, LUT4 (`constexpr_lut_to_dense`, 16 rows per LUT), int8 / int4 / uint4 per output row (`constexpr_blockwise_shift_scale`, no offset or integer offset) | compiles |
+| Any per-block scale inside a row (MLX's 64-input groups), any fp16 offset | **fails** (int8, int4, uint4 alike) |
+
+So MLX 4-bit weights can't be used as they are: they need re-quantizing per row (lossy), LUT4 (failed precision
+before), or a reformulation (each 64-input block as its own row of a grouped conv, then a sum; MLX's bias as a
+separate small matmul on block sums). Untested.
+
+## Gotchas
+- Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
+  8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the
+  header bytes as weights: its benchmarks time wrong numbers.
+- I/O surfaces: each channel's plane is padded to 64 bytes; take `BatchStride` / `PlaneStride` from
+  `modelAttributes[NetworkStatusList][0][LiveInputList]` or eval fails with 0x1D.
+- iOS18 constexpr ops take their tensors inline (`data = tensor<uint4, ...>(BLOBFILE(...))`), as coremlcompiler writes them.
+- Test weights must be zero-mean, or a ReLU chain overflows fp16 (the ANE then outputs 0).
+
+## What it changes
+- **27B prefill** is compute-bound at chunk 1024; its Core ML block reaches ~9.5 TFLOPS against this 17.8 ceiling.
+  [target-qwen4.md](target-qwen4.md) §A measures the 27B block through this framework and moves the engine to it.
+- **Qwen4 (group 6):** the same builder makes calls A and B; int8 or exact 4-bit baked weights cost the same read
+  time per weight, so the smaller form wins once precision passes.
+- **Decode** stays on the GPU: ~124 GB/s at most, half the GPU's, and a 27B int8 step would take ~0.22 s.
