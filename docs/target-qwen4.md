@@ -339,10 +339,14 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   ~0.23 GB, the 4-bit size). Done, loses: exact (`ane_block q4check`: 0 of 1.22 G weights
   differ; 535 of 751 M scales are fp16 subnormals, error <= 3e-8), cos >= 0.99999 vs fp16 baked, but 184-190 / 370-387
   ms at S 512 / 1024, 6.5-7x slower than fp16 baked (the per-block partial sums leave the conv); ~0.42 GB a layer.
-- [ ] **Compile and load cost.** Per block kind with weights as inputs; per layer when baked (64 layers); whether a
+- [x] **Compile and load cost.** Per block kind with weights as inputs; per layer when baked (64 layers); whether a
   second process reuses compiled programs (aned cache) and how long a warm load takes; the ~119-compiles-per-process
   limit against 64 layers x 2 chunk sizes. **Check:** numbers recorded; a route that needs > 119 compiles has a
-  workaround (e.g. one model, several procedures; or chunk 512 via padding to 1024).
+  workaround (e.g. one model, several procedures; or chunk 512 via padding to 1024). Done: weights as inputs 8 programs,
+  ~45 s cold once, then 5-20 ms each from aned's cache (check `compiledModelExists`: compileWithQoS ignores the cache);
+  baked ~6.5 s (fp16) / ~6 s (4-bit) a layer cold, 2.75 / 0.4 s warm. The limit is 122 *loaded* programs (not
+  compiles); 64 x 2 fits as one program per layer with two procedures (`ane_block procedures` PASS; 122 of 130
+  two-procedure programs stay loaded: a program counts once).
 - [ ] **Decision.** Weights-as-inputs (private), baked exact 4-bit, or stay on Core ML; with GPU sharing the matmuls
   (~285 tok/s *estimate* for a lone 4096 prompt) noted but not built. **Check:** decision with the numbers in ane-private.md; the
   losing tool code deleted.

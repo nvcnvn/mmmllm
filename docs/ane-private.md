@@ -131,6 +131,30 @@ second small conv, [Cout, Cin / 64] fp16, over x's 64-input block sums (a ones g
   speed, but the compiler rejects LUT blocks along the input axis (`InvalidMILProgram`); the same op with a LUT per
   16 rows compiles and runs at 6.9 ms (fp16-baked speed). So no exact or fp16-exact 4-bit form runs fast.
 
+### Compile and load
+
+| Route | programs | first start (cold compile) | later starts (aned cache) |
+|---|---|---|---|
+| weights as inputs | 8 (4 kinds × S 512 / 1024) | 0.9-1.4 s none_linear, 5.5-7.7 s each other kind: ~45 s once | 5-20 ms load each |
+| baked fp16 | 64 layers × 2 | 1.4 s blob (dequant, 1 core) + 3.8 s compile + 1.3 s hash / write / load: ~6.5 s a layer, ~7 min a chunk size | 1.4 + 1.3 s a layer: ~3 min (and ~48 GB) |
+| exact 4-bit | 64 layers × 2 | 0.06 s blob + 5.6-6.2 s compile: ~6.4 min a chunk size | 0.06 + 0.35 s a layer: ~26 s |
+
+- **aned caches compiled programs across processes**, keyed by the model's identifier (a hash of MIL text + weights):
+  `compiledModelExists` is true in a second process and `loadWithQoS` alone takes 5-20 ms. But `compileWithQoS`
+  doesn't consult that cache (7.7 s every call): check `compiledModelExists` first. `purgeCompiledModel` drops the
+  entry. Value names must not depend on what was built before in the process, or the text and the hash change
+  (`tools/ane_block.m` restarts its numbering per program). The cache is root-owned: its place and size aren't
+  readable; free space on the data volume fell 207 MB for one cold exact-4-bit layer (fp16: no visible change).
+- **The limit is on loaded programs, not compiles** (`ane_block limit N keep|free`): 122 distinct programs stay
+  loaded in one process, the 123rd fails with `Program load failed — no ANE resources` (code 54); compiled and
+  unloaded one at a time, 140 of 140 pass. Weights as inputs needs 8. A baked route at 64 layers × 2 chunk sizes needs
+  128: **one program per layer with two functions** (S 512 and S 1024) works (`ane_block procedures`: each function
+  is a procedure, run by `procedureIndex`, PASS), so 64: the review loaded 130 two-procedure programs and 122 stayed
+  loaded, so two procedures count as one program. Padding the 512 tail to 1024 would be the other way out.
+  Each procedure has its own `NetworkStatusList` entry, and the request's input / output indices are the symbol
+  indices `ANEFModelProcedures[p]` lists (procedure 1's x is symbol 1), else eval fails. Whether two procedures
+  share their baked weights in memory is not measured.
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the

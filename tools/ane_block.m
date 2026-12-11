@@ -9,6 +9,8 @@
 //            failing on any difference
 //        ./ane_block hold S input|fp16|q4 LAYER...   all loaded at once: the memory they hold
 //        ./ane_block q4check LAYER...   CPU: the q4 blocks' weights equal MLX's dequant exactly
+//        ./ane_block limit N keep|free   compile + load N distinct tiny programs in one process
+//        ./ane_block procedures      one program, two functions (S 32, S 64), each run by procedure index
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -52,6 +54,7 @@ typedef struct {
     NSDictionary *in_attr[MAX_IO], *out_attr[MAX_IO];  // LiveInputList / LiveOutputList entries: Name, strides, sizes
     NSString* dir;
     double compile_ms, load_ms;
+    bool cached;  // compiled program found in aned's cache: no compile
 } Ane;
 
 static IOSurfaceRef surface(size_t bytes) {
@@ -106,7 +109,10 @@ static Ane* ane_load(NSString* mil, NSData* blob) {
     }
     NSError* e = nil;
     double t0 = now_ms();
-    bool ok = ((BOOL(*)(id, SEL, unsigned, id, NSError**))objc_msgSend)(a->model, @selector(compileWithQoS:options:error:), 21, @{}, &e);
+    // aned keeps compiled programs across processes, keyed by the model's identifier (a hash of MIL + weights)
+    if (getenv("ANE_PURGE")) ((void(*)(id, SEL))objc_msgSend)(a->model, @selector(purgeCompiledModel));
+    a->cached = ((BOOL(*)(id, SEL))objc_msgSend)(a->model, @selector(compiledModelExists));
+    bool ok = a->cached || ((BOOL(*)(id, SEL, unsigned, id, NSError**))objc_msgSend)(a->model, @selector(compileWithQoS:options:error:), 21, @{}, &e);
     a->compile_ms = now_ms() - t0;
     ok = ok && ((BOOL(*)(id, SEL, unsigned, id, NSError**))objc_msgSend)(a->model, @selector(loadWithQoS:options:error:), 21, @{}, &e);
     a->load_ms = now_ms() - t0 - a->compile_ms;
@@ -182,7 +188,10 @@ static bool ane_get(Ane* a, const char* name, float* v) {
 
 // ---- MIL emitter ----
 
+static int g_names;
+
 static NSMutableString* mil_begin(void) {
+    g_names = 0;
     return [NSMutableString stringWithString:
         @"program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, "
         @"{\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n{\n"];
@@ -198,11 +207,9 @@ static NSString* T(int n, const int* dims) {
 #define T4(a, b, c, d) T(4, (int[]){a, b, c, d})
 #define T2(a, b) T(2, (int[]){a, b})
 
-// Next value name, "v<n>"
-static NSString* fresh(void) {
-    static int n;
-    return [NSString stringWithFormat:@"v%d", n++];
-}
+// Next value name, "v<n>"; numbering restarts with each program (mil_begin), so the same graph gives the same text
+// (and hits aned's cache) whatever was built before it
+static NSString* fresh(void) { return [NSString stringWithFormat:@"v%d", g_names++]; }
 
 // A const: `type name = const()[name = string("name"), val = type(literal)]`, e.g. ("bool", "true"),
 // ("tensor<int32, [2]>", "[1, 1]").
@@ -702,10 +709,12 @@ static int run_block1(int layer, int S, Route route, bool compare, int iters, An
     printf("%s S=%d %s (layer %d): MIL %zu KB, blob %.1f MB, built in %.0f ms\n", b.kind, S, kRoute[route], layer,
            mil.length / 1024, blob.length / 1e6, now_ms() - t0);
     fflush(stdout);
+    t0 = now_ms();
     Ane* k = ane_load(mil, blob);
     if (!k) return 1;
     blob = nil;
-    printf("  compile %.0f ms, load %.0f ms, %d inputs, %d outputs\n", k->compile_ms, k->load_ms, k->nin, k->nout);
+    printf("  ane_load %.0f ms in all (hash, write the files, compile or find it cached, load)\n", now_ms() - t0);
+    printf("  compile %.0f ms%s, load %.0f ms, %d inputs, %d outputs\n", k->compile_ms, k->cached ? " (cached)" : "", k->load_ms, k->nin, k->nout);
     mem("loaded");
     g_rng = 0x9E3779B97F4A7C15;
     float* x = malloc((size_t)H * S * 4);
@@ -777,6 +786,74 @@ static int run_block1(int layer, int S, Route route, bool compare, int iters, An
 // fp16 bias (block-sum conv), equals MLX's dequant bf16 scale x q + bf16 bias exactly in fp32 (as MLX's quantized
 // matmul uses it, unrounded), for every element of every matrix of the given layers' blocks; and every scale and
 // bias in all 64 layers converts bf16 -> fp16 exactly.
+// Two functions (S 32 and S 64) in one program, run by procedure index: one program can serve both chunk sizes. Each
+// procedure has its own NetworkStatusList entry, and the request's input / output indices are the symbol indices
+// ANEFModelProcedures lists for it (procedure 1's x is symbol 1, not 0), else eval fails.
+static int procedures(void) {
+    NSMutableString* m = mil_begin();
+    int Ss[2] = {32, 64};
+    for (int f = 0; f < 2; f++)
+        [m appendFormat:@"    func f%d<ios18>(%@ x) {\n        fp16 c = const()[name = string(\"c\"), val = fp16(%d.0)];\n"
+                         "        %@ y = mul(x = x, y = c)[name = string(\"y\")];\n    } -> (y);\n", f, T4(1, 64, 1, Ss[f]), f + 2, T4(1, 64, 1, Ss[f])];
+    [m appendString:@"}\n"];
+    Ane* k = ane_load(m, nil);  // binds procedure 0's request; procedure 1's is made below
+    if (!k) return 1;
+    NSDictionary* attrs = ((id(*)(id, SEL))objc_msgSend)(k->model, @selector(modelAttributes));
+    NSArray *nets = attrs[@"NetworkStatusList"], *procs = attrs[@"ANEFModelDescription"][@"ANEFModelProcedures"];
+    Class IO = NSClassFromString(@"_ANEIOSurfaceObject");
+    int bad = nets.count != 2;
+    for (int p = 0; p < (int)nets.count; p++) {
+        NSDictionary *li = nets[p][@"LiveInputList"][0], *lo = nets[p][@"LiveOutputList"][0];
+        IOSurfaceRef in = surface([li[@"BatchStride"] unsignedLongValue]), out = surface([lo[@"BatchStride"] unsignedLongValue]);
+        size_t W = [li[@"Width"] unsignedLongValue];
+        float* x = malloc(64 * W * 4), *y = malloc(64 * W * 4);
+        for (size_t i = 0; i < 64 * W; i++) x[i] = urand();
+        ane_io(li, in, x, true);
+        id req = ((id(*)(Class, SEL, id, id, id, id, id, id, id))objc_msgSend)(NSClassFromString(@"_ANERequest"),
+            @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+            @[((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(IO, @selector(objectWithIOSurface:), in)], procs[p][@"ANEFModelInputSymbolIndexArray"],
+            @[((id(*)(Class, SEL, IOSurfaceRef))objc_msgSend)(IO, @selector(objectWithIOSurface:), out)], procs[p][@"ANEFModelOutputSymbolIndexArray"],
+            nil, nil, @(p));
+        NSError* e = nil;
+        bool ok = ((BOOL(*)(id, SEL, unsigned, id, id, NSError**))objc_msgSend)(k->model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, req, &e);
+        ane_io(lo, out, y, false);
+        double err = 0;
+        for (size_t i = 0; i < 64 * W; i++) err = fmax(err, fabs(y[i] - (p + 2) * x[i]));
+        printf("procedure %d (S %zu): eval %s, max err %.2g\n", p, W, ok ? "ok" : e.description.UTF8String, err);
+        bad |= !ok || err > 1e-2;
+        free(x); free(y);
+        CFRelease(in); CFRelease(out);
+    }
+    ane_free(k);
+    printf(bad ? "FAIL\n" : "PASS\n");
+    return bad;
+}
+
+// How many distinct programs one process can compile and load: tiny conv programs, each with its own constant (so no
+// cache hits), kept loaded (keep) or unloaded after each (free). Stops at the first failure.
+static int limit(int n, bool keep) {
+    Ane** ks = calloc(n, sizeof(Ane*));
+    uint32_t salt = arc4random();
+    int i = 0;
+    double t0 = now_ms();
+    for (; i < n; i++) {
+        @autoreleasepool {
+            NSMutableString* m = mil_begin();
+            [m appendFormat:@"    func main<ios18>(%@ x) {\n", T4(1, 64, 1, 64)];
+            NSString* y = op(m, T4(1, 64, 1, 64), @"mul", [NSString stringWithFormat:@"x = x, y = %@",
+                             cst(m, @"fp16", [NSString stringWithFormat:@"%a", 1.0 + (salt % 1000) * 1e-3 + i * 1e-6])]);
+            [m appendFormat:@"    } -> (%@);\n}\n", y];
+            if (!(ks[i] = ane_load(m, nil))) break;
+            if (!keep) ane_free(ks[i]), ks[i] = NULL;
+        }
+    }
+    printf("%s: %d of %d programs compiled and loaded (%.0f ms each)\n", keep ? "kept loaded" : "unloaded after each", i, n,
+           (now_ms() - t0) / (i ? i : 1));
+    for (int j = 0; j < n; j++) ane_free(ks[j]);
+    free(ks);
+    return i < n;
+}
+
 static int q4check(int n, char** layers) {
     if (!weights_open()) { fprintf(stderr, "no weights cache at %s\n", WEIGHTS.UTF8String); return 1; }
     size_t inexact = 0, total = 0, tiny = 0;
@@ -840,6 +917,8 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "multi")) return multi();
         if (argc > 1 && !strcmp(argv[1], "q4check")) return q4check(argc - 2, argv + 2);
+        if (argc > 1 && !strcmp(argv[1], "procedures")) return procedures();
+        if (argc > 3 && !strcmp(argv[1], "limit")) return limit(atoi(argv[2]), !strcmp(argv[3], "keep"));
         if (argc > 4 && !strcmp(argv[1], "block")) {  // block S route layer... [-c] [-n iters]
             int S = atoi(argv[2]), bad = 0, iters = 11;
             Route r = !strcmp(argv[3], "fp16") ? W_FP16 : !strcmp(argv[3], "q4") ? W_Q4 : W_INPUT;
