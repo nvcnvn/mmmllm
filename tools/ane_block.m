@@ -1,7 +1,7 @@
 // The 27B's ANE block through the private AppleNeuralEngine framework (docs/ane-private.md, target-qwen4.md §A1).
 // The runtime (ane_load / ane_eval / ane_put / ane_get) and the MIL emitter are plain C functions over ObjC, kept
 // liftable into src/ (A2).
-// Build: xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework CoreML -ldl -o ane_block tools/ane_block.m
+// Build: xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework IOKit -framework CoreML -ldl -o ane_block tools/ane_block.m
 // Run:   ./ane_block multi          3 inputs (two [1, C, 1, S] and a 2-D weight), 3 outputs, vs the CPU
 //        ./ane_block block S input|fp16|q4 LAYER... [-c] [-n N]
 //            the 27B's dense block for each LAYER (0 none_linear, 1 linear_linear, 3 linear_full, 4 full_linear) at
@@ -9,8 +9,10 @@
 //            failing on any difference
 #import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
 #import <sys/mman.h>
@@ -84,11 +86,22 @@ static Ane* ane_load(NSString* mil, NSData* blob) {
         @selector(modelWithMILText:weights:optionsPlist:), text, @{@"@model_path/weights/weight.bin" : @{@"offset" : @0, @"data" : blob}}, nil);
     a->model = desc ? ((id(*)(Class, SEL, id))objc_msgSend)(NSClassFromString(@"_ANEInMemoryModel"), @selector(inMemoryModelWithDescriptor:), desc) : nil;
     if (!a->model) { fprintf(stderr, "descriptor refused\n"); free(a); return NULL; }
+    // the compiler reads the model from a directory (model.mil + weights/weight.bin; it refuses the in-memory model
+    // without it) and only from NSTemporaryDirectory: elsewhere (the T5 drive) a cold compile fails with
+    // "verifyBundleAtPath: invalid model". It is on the internal disk, so the directory is deleted right after load.
     a->dir = [NSTemporaryDirectory() stringByAppendingPathComponent:((id(*)(id, SEL))objc_msgSend)(a->model, @selector(hexStringIdentifier))];
     NSFileManager* fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:[a->dir stringByAppendingPathComponent:@"weights"] withIntermediateDirectories:YES attributes:nil error:nil];
     [text writeToFile:[a->dir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
-    [blob writeToFile:[a->dir stringByAppendingPathComponent:@"weights/weight.bin"] atomically:YES];
+    NSString* wpath = [a->dir stringByAppendingPathComponent:@"weights/weight.bin"];
+    [blob writeToFile:wpath atomically:YES];
+    // the model keeps its descriptor and so the blob: hand it the file, mapped (clean pages), not the caller's copy
+    NSData* mapped = [NSData dataWithContentsOfFile:wpath options:NSDataReadingMappedAlways error:nil];
+    if (mapped.length == blob.length) {
+        desc = ((id(*)(Class, SEL, id, id, id))objc_msgSend)(NSClassFromString(@"_ANEInMemoryModelDescriptor"),
+            @selector(modelWithMILText:weights:optionsPlist:), text, @{@"@model_path/weights/weight.bin" : @{@"offset" : @0, @"data" : mapped}}, nil);
+        a->model = ((id(*)(Class, SEL, id))objc_msgSend)(NSClassFromString(@"_ANEInMemoryModel"), @selector(inMemoryModelWithDescriptor:), desc);
+    }
     NSError* e = nil;
     double t0 = now_ms();
     bool ok = ((BOOL(*)(id, SEL, unsigned, id, NSError**))objc_msgSend)(a->model, @selector(compileWithQoS:options:error:), 21, @{}, &e);
@@ -96,6 +109,8 @@ static Ane* ane_load(NSString* mil, NSData* blob) {
     ok = ok && ((BOOL(*)(id, SEL, unsigned, id, NSError**))objc_msgSend)(a->model, @selector(loadWithQoS:options:error:), 21, @{}, &e);
     a->load_ms = now_ms() - t0 - a->compile_ms;
     if (!ok) { fprintf(stderr, "compile/load: %s\n", e.description.UTF8String); ane_free(a); return NULL; }
+    [fm removeItemAtPath:a->dir error:nil];  // the model keeps the weight file mapped: its pages stay valid
+    a->dir = nil;
     NSDictionary* live = ((NSDictionary*)((id(*)(id, SEL))objc_msgSend)(a->model, @selector(modelAttributes)))[@"NetworkStatusList"][0];
     NSArray *ins = live[@"LiveInputList"], *outs = live[@"LiveOutputList"];
     if (ins.count > MAX_IO || outs.count > MAX_IO) { fprintf(stderr, "too many inputs / outputs\n"); ane_free(a); return NULL; }
@@ -572,6 +587,28 @@ static float frand(void) {  // deterministic [-1, 1): the same inputs in every r
     return (float)(g_rng >> 40) / (float)(1 << 23) - 1.0f;
 }
 
+// System-wide wired memory (the ANE's weights are wired by the kernel; aned's own memory isn't readable without root
+// beyond its RSS), this process's footprint, aned's RSS
+static void mem(const char* when) {
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &n);
+    task_vm_info_data_t t;
+    mach_msg_type_number_t tn = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&t, &tn);
+    long rss = 0;
+    FILE* f = popen("ps -o rss= -p $(pgrep -x aned)", "r");
+    if (f) { if (fscanf(f, "%ld", &rss) != 1) rss = 0; pclose(f); }
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    NSDictionary* io = CFBridgingRelease(IORegistryEntryCreateCFProperty(root, CFSTR("IOKitDiagnostics"), kCFAllocatorDefault, 0));
+    IOObjectRelease(root);
+    double pg = vm_page_size / 1e9;
+    printf("  mem %-9s wired %.2f, IOKit pageable %.2f, anonymous %.2f, file-backed %.2f GB (system); this process %.2f GB, aned RSS %.2f GB\n",
+           when, v.wire_count * pg, [io[@"Pageable allocation"] doubleValue] / 1e9, v.internal_page_count * pg,
+           v.external_page_count * pg, t.phys_footprint / 1e9, rss / 1e6);
+    fflush(stdout);
+}
+
 static int cmpd(const void* a, const void* b) { double x = *(double*)a, y = *(double*)b; return (x > y) - (x < y); }
 
 // Core ML's block (ane.py build) on the same inputs: x / o from the dense [C][S] activations, weights dequantized as
@@ -630,12 +667,17 @@ static NSDictionary* coreml_outputs(const Block* b, int S, const float* x, const
 
 // One block: build its MIL (route), compile + load, fill inputs (the same in every run), time `iters` evals, then
 // compare each output with Core ML's (compare) and with the saved outputs of the fp16-baked route (q4).
-static int run_block(int layer, int S, Route route, bool compare, int iters) {
+static int run_block1(int layer, int S, Route route, bool compare, int iters, Ane** keep);
+static int run_block(int layer, int S, Route route, bool compare, int iters, Ane** keep) {
+    @autoreleasepool { return run_block1(layer, S, route, compare, iters, keep); }
+}
+static int run_block1(int layer, int S, Route route, bool compare, int iters, Ane** keep) {
     if (!weights_open()) { fprintf(stderr, "no weights cache at %s\n", WEIGHTS.UTF8String); return 1; }
     Block b = block_of(layer);
     double flops = 0;
     for (int i = 0; i < b.nmat; i++) flops += 2.0 * b.mat[i].N * b.mat[i].K * S;
-    NSMutableData* blob = [NSMutableData data];
+    mem("before");
+    NSMutableData* blob = [[NSMutableData alloc] init];
     double t0 = now_ms();
     NSString* mil;
     @autoreleasepool { mil = block_mil(&b, S, route, blob); }
@@ -646,6 +688,7 @@ static int run_block(int layer, int S, Route route, bool compare, int iters) {
     if (!k) return 1;
     blob = nil;
     printf("  compile %.0f ms, load %.0f ms, %d inputs, %d outputs\n", k->compile_ms, k->load_ms, k->nin, k->nout);
+    mem("loaded");
     g_rng = 0x9E3779B97F4A7C15;
     float* x = malloc((size_t)H * S * 4);
     float* o = malloc((size_t)ODIM * S * 4);
@@ -675,6 +718,7 @@ static int run_block(int layer, int S, Route route, bool compare, int iters) {
         if (!ane_eval(k)) return 1;
         if (it >= 3) t[it - 3] = now_ms() - t1;
     }
+    mem("evaluated");
     qsort(t, iters, sizeof(double), cmpd);
     printf("  eval %.2f ms (median of %d, min %.2f), %.2f TFLOPS\n", t[iters / 2], iters, t[0], flops / t[iters / 2] / 1e9);
     fflush(stdout);
@@ -705,7 +749,9 @@ static int run_block(int layer, int S, Route route, bool compare, int iters) {
     }
     fflush(stdout);
     free(x); free(o);
+    if (keep) { *keep = k; return bad; }
     ane_free(k);
+    mem("unloaded");
     return bad;
 }
 
@@ -722,9 +768,22 @@ int main(int argc, char** argv) {
             }
             for (int i = 4; i < argc; i++) {
                 if (!strcmp(argv[i], "-n")) i++;
-                else if (strcmp(argv[i], "-c")) bad |= run_block(atoi(argv[i]), S, r, compare, iters);
+                else if (strcmp(argv[i], "-c")) bad |= run_block(atoi(argv[i]), S, r, compare, iters, NULL);
             }
             return bad;
+        }
+        if (argc > 4 && !strcmp(argv[1], "hold")) {  // hold S route layer...: all loaded at once, for the memory they take
+            int S = atoi(argv[2]), n = 0;
+            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : !strcmp(argv[3], "q4") ? W_Q4 : W_INPUT;
+            Ane* ks[64];
+            mem("start");
+            for (int i = 4; i < argc && n < 64; i++)
+                if (run_block(atoi(argv[i]), S, r, false, 1, &ks[n])) return 1;
+                else n++;
+            mem("all loaded");
+            for (int i = 0; i < n; i++) ane_free(ks[i]);
+            mem("all freed");
+            return 0;
         }
         fprintf(stderr, "usage: see the header\n");
         return 2;

@@ -76,6 +76,30 @@ as the GPU does. `-c` runs Core ML's block (from `ane.py build`) on the same inp
 - Same speed as Core ML (within ~2%): with weights as inputs the block is the graph's own limit (~9.4 TFLOPS of 17.8), not Core
   ML's overhead. The private framework alone buys nothing here.
 
+### Baked fp16 weights (the ceiling for this graph)
+
+`block S fp16`: the same graph with each Cin ≤ 1024 × Cout ≤ 4096 piece a baked fp16 const (dequantized from the
+4-bit weights as the GPU does, 745-767 MB a layer) and a 1×1 conv in place of the matmul; gammas baked too. Inputs
+are only x and o.
+
+| Block | S 512 | S 1024 | vs weights as inputs |
+|---|---|---|---|
+| none_linear | 6.5 ms | 12.3 ms | 1.5-1.7× |
+| linear_linear | 27.3 ms | 55.1 ms (14.2 TFLOPS) | 1.7× / 1.5× |
+| linear_full | 27.9 ms | 56.2 ms | 1.7× / 1.5× |
+| full_linear | 27.3 ms | 54.2 ms (14.5 TFLOPS) | 1.7× / 1.5× |
+| compile | 0.8 s / 3.7-4.2 s (none_linear / others) | same | + 0.3-1.4 s to build the blob on one CPU core |
+
+- Outputs again bit-identical to Core ML's block fed the same fp16 weights as inputs (rel err 0, cos 1).
+- **Memory** (`hold 1024 fp16 1 2 5`: three layers loaded at once): the process keeps no copy once the model is
+  handed the weight file mapped (footprint +0.07 GB a layer: its I/O surfaces); aned's RSS doesn't move (0.04 GB;
+  `footprint` / `vmmap` of aned need root). System wired memory rose 1.42 GB for the three (0.47 a layer, ~0.77
+  expected) and fell 0.74 at unload: three other sessions make it noisy. The compiler needs the weight file on disk
+  (`verifyBundleAtPath: invalid model` without it), and for a cold compile only under `NSTemporaryDirectory()` (on the
+  internal disk; `TMPDIR` is ignored, and a directory on the T5 drive fails the same way): 0.77 GB a layer, written
+  for the compile and load and deleted right after (the model keeps the file mapped).
+- 64 layers of fp16 would be ~48 GB: a ceiling to compare with, not a route.
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the

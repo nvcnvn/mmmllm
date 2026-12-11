@@ -327,8 +327,10 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   per output, fp16-level); time per block vs 47.4 / 82.5 ms at S 512 / 1024. Done (`tools/ane_block.m block`): all 4 kinds x
   2 sizes bit-identical to Core ML (rel err 0, cos 1); 46.8-47.5 / 83.3-84.4 ms at S 512 / 1024 vs Core ML's
   82.1-82.4 ms at 1024 for the same block in the same process (review): ~9.4 TFLOPS either way.
-- [ ] **Same block, baked fp16 weights** (the ceiling for this graph; one layer's ~730 MiB). **Check:** time; ANE
-  wired memory per layer (`footprint` / `vmmap` of the process and `aned`).
+- [x] **Same block, baked fp16 weights** (the ceiling for this graph; one layer's ~730 MiB). **Check:** time; ANE
+  wired memory per layer (`footprint` / `vmmap` of the process and `aned`). Done: 27.3-27.9 / 54.2-56.2 ms at S 512 /
+  1024 (~14.3 TFLOPS, 1.5-1.7x weights as inputs), bit-identical to Core ML; memory: the process holds no copy, aned
+  RSS flat, system wired +0.47 GB a layer (noisy; aned unreadable without root).
 - [ ] **Exact MLX 4-bit, baked.** The compiler takes only per-row scales: each 64-input block becomes a row of a
   grouped conv (uint4 data, per-row fp16 scale, no offset), the groups are summed, and MLX's bias is a separate
   [Cout, Cin/64] matmul on the input's 64-blocks' sums. Weights come from the weights cache unchanged (no
