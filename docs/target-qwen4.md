@@ -315,10 +315,12 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
 [ane-private.md](ane-private.md); losing routes are deleted, not kept as flags.
 
 ### A1. Measure (tools only, no engine change)
-- [ ] **Multi-input requests.** maderix/ANE reports error 0x1D for requests with more than one input and packs all
+- [x] **Multi-input requests.** maderix/ANE reports error 0x1D for requests with more than one input and packs all
   inputs into one. The 27B block has ~15 inputs (x, o, weight matrices, norm scales). **Check:** a tool evaluates a
   graph with 3+ IOSurface inputs (and 2+ outputs) through `_ANERequest` and matches a CPU reference; if it fails, the
-  packing that works, with its cost.
+  packing that works, with its cost. Done: works unpacked
+  (`tools/ane_block.m multi`: 3 inputs, 3 outputs, rel err ≤ 6.6e-4 vs CPU over 3 runs); 0x1D was surface sizing. Bind by name:
+  the load reply sorts inputs and outputs by name.
 - [ ] **27B block, weights as inputs, through the private framework.** MIL text generated in C++ (a port of `_build`'s
   graph: same pieces, RMSNorm as layer_norm over [x, -x], same outputs) for the 4 kinds at S 512 / 1024, Qwen3.6-27B
   shapes. **Check:** on the same random inputs, output vs the Core ML block from `ane.py build` (max rel err and cos

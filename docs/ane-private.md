@@ -40,6 +40,17 @@ So MLX 4-bit weights can't be used as they are: they need re-quantizing per row 
 before), or a reformulation (each 64-input block as its own row of a grouped conv, then a sum; MLX's bias as a
 separate small matmul on block sums). Untested.
 
+## Multi-input requests work
+
+maderix/ANE reports error 0x1D for a request with more than one input and packs every input into one surface. That
+error is the surface sizing (Gotchas, second item), not the input count: `tools/ane_block.m multi` evaluates a graph
+with 3 IOSurface inputs (two [1, 256, 1, 64] activations and a 2-D [384, 256] weight) and 3 outputs through one
+`_ANERequest`, twice with fresh inputs, and matches the CPU (rel err ≤ 6.6e-4 over 3 runs, cos 1.000000). No packing needed.
+- The load reply lists inputs and outputs **sorted by name** (`a b w` for a function declared `(b, a, w)`;
+  outputs as `<name>@output`), and the request's indices follow that list: bind surfaces by `Name`, not by position.
+- A 2-D [H, W] tensor is one plane (Channels 1, Height H, RowStride = W × 2 rounded up to 64); a [1, C, 1, S] one is
+  C planes of `PlaneStride` bytes. Element (c, h, w) sits at c·PlaneStride + h·RowStride + 2w.
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the
