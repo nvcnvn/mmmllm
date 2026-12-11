@@ -1,13 +1,20 @@
 // The 27B's ANE block through the private AppleNeuralEngine framework (docs/ane-private.md, target-qwen4.md §A1).
 // The runtime (ane_load / ane_eval / ane_put / ane_get) and the MIL emitter are plain C functions over ObjC, kept
 // liftable into src/ (A2).
-// Build: xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -ldl -o ane_block tools/ane_block.m
+// Build: xcrun clang -O2 -fobjc-arc -framework Foundation -framework IOSurface -framework CoreML -ldl -o ane_block tools/ane_block.m
 // Run:   ./ane_block multi          3 inputs (two [1, C, 1, S] and a 2-D weight), 3 outputs, vs the CPU
+//        ./ane_block block S input|fp16|q4 LAYER... [-c] [-n N]
+//            the 27B's dense block for each LAYER (0 none_linear, 1 linear_linear, 3 linear_full, 4 full_linear) at
+//            chunk S, weights as inputs or baked; times N evals; -c compares with Core ML's block (ane.py build),
+//            failing on any difference
+#import <CoreML/CoreML.h>
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
+#import <sys/mman.h>
+#import <sys/stat.h>
 
 static double now_ms(void) {
     static mach_timebase_info_data_t tb;
@@ -188,12 +195,12 @@ static NSString* cst(NSMutableString* m, NSString* type, NSString* literal) {
     return v;
 }
 
-// An op: `type name = op(args)[name = string("name")]`
-static NSString* op(NSMutableString* m, NSString* type, NSString* name, NSString* args) {
-    NSString* v = fresh();
+// An op: `type v = name(args)[name = string("v")]`, v given (an output's name) or fresh
+static NSString* opv(NSMutableString* m, NSString* v, NSString* type, NSString* name, NSString* args) {
     [m appendFormat:@"        %@ %@ = %@(%@)[name = string(\"%@\")];\n", type, v, name, args, v];
     return v;
 }
+static NSString* op(NSMutableString* m, NSString* type, NSString* name, NSString* args) { return opv(m, fresh(), type, name, args); }
 
 static NSString* ints(int n, const int* v) {
     NSMutableString* s = [NSMutableString stringWithFormat:@"[%d", v[0]];
@@ -275,9 +282,450 @@ static int multi(void) {
     return bad;
 }
 
+// ---- the 27B's weights: the engine's weights cache (safetensors, MLX 4-bit: uint32 words of 8 nibbles, low
+// first; a bf16 scale and bias per 64 inputs) ----
+
+static NSString* const WEIGHTS = @"/Volumes/T5/cache/mllm/weights/models--mlx-community--Qwen3.6-27B-4bit-29f0cc98cd90-v3";
+static NSString* const COREML = @"/Volumes/T5/cache/mllm/ane/models--mlx-community--Qwen3.6-27B-4bit-29f0cc98cd90";
+static NSMutableDictionary* g_tensors;  // name -> pointer (NSValue)
+
+static bool weights_open(void) {
+    if (g_tensors) return true;
+    g_tensors = [NSMutableDictionary dictionary];
+    for (NSString* f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:WEIGHTS error:nil]) {
+        if (![f hasSuffix:@".safetensors"]) continue;
+        int fd = open([WEIGHTS stringByAppendingPathComponent:f].UTF8String, O_RDONLY);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st)) return false;
+        uint8_t* p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) return false;
+        uint64_t n = *(uint64_t*)p;
+        NSDictionary* h = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:p + 8 length:n freeWhenDone:NO] options:0 error:nil];
+        for (NSString* k in h)
+            if (![k isEqual:@"__metadata__"])
+                g_tensors[k] = [NSValue valueWithPointer:p + 8 + n + [h[k][@"data_offsets"][0] unsignedLongLongValue]];
+    }
+    return g_tensors.count > 0;
+}
+
+static const void* tensor(int layer, NSString* name) {
+    NSValue* v = g_tensors[[NSString stringWithFormat:@"language_model.model.layers.%d.%@", layer, name]];
+    if (!v) { fprintf(stderr, "no tensor layers.%d.%s\n", layer, name.UTF8String); exit(1); }
+    return v.pointerValue;
+}
+
+static float bf16(uint16_t v) {
+    uint32_t u = (uint32_t)v << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+// ---- the block (py/mmmllm/ane.py _build's graph, Qwen3.6-27B shapes) ----
+// Dense block for layer i: x, o -> o_proj(i-1) + residual -> norm, FFN(i-1) + residual -> norm -> projections of
+// layer i. Activations are [1, C, 1, S] (the ANE's layout: a plane per channel); each linear is cut into
+// Cin <= 1024 x Cout <= 4096 pieces (4x the unsplit speed). Outputs out_<field>, the Workspace field each fills.
+
+enum { H = 5120, INTER = 17408, HD = 256, NH = 24, NKV = 4, ODIM = 6144 };
+typedef enum { W_INPUT, W_FP16, W_Q4 } Route;
+static const char* kRoute[] = {"input", "fp16", "q4"};
+
+typedef struct { const char* name; NSString* tensor; int layer, N, K; } Mat;  // MLX 4-bit [N, K]
+typedef struct { const char* name; NSString* tensor; int layer, C; bool head; } Gamma;  // head: [1, 1, C, 1]
+typedef struct { int layer; bool prev, full; Mat mat[8]; int nmat; Gamma g[4]; int ng; const char* kind; } Block;
+
+static bool is_full(int layer) { return layer % 4 == 3; }
+
+static Block block_of(int layer) {
+    Block b = {layer, layer > 0, is_full(layer)};
+    int p = layer - 1;
+    if (b.prev) {
+        b.mat[b.nmat++] = (Mat){"o", is_full(p) ? @"self_attn.o_proj" : @"linear_attn.out_proj", p, H, ODIM};
+        b.mat[b.nmat++] = (Mat){"gate", @"mlp.gate_proj", p, INTER, H};
+        b.mat[b.nmat++] = (Mat){"up", @"mlp.up_proj", p, INTER, H};
+        b.mat[b.nmat++] = (Mat){"down", @"mlp.down_proj", p, H, INTER};
+        b.g[b.ng++] = (Gamma){"post", @"post_attention_layernorm.weight", p, H};
+    }
+    b.g[b.ng++] = (Gamma){"in", @"input_layernorm.weight", layer, H};
+    if (b.full) {
+        b.mat[b.nmat++] = (Mat){"q", @"self_attn.q_proj", layer, 2 * NH * HD, H};
+        b.mat[b.nmat++] = (Mat){"k", @"self_attn.k_proj", layer, NKV * HD, H};
+        b.mat[b.nmat++] = (Mat){"v", @"self_attn.v_proj", layer, NKV * HD, H};
+        b.g[b.ng++] = (Gamma){"q", @"self_attn.q_norm.weight", layer, HD, true};
+        b.g[b.ng++] = (Gamma){"k", @"self_attn.k_norm.weight", layer, HD, true};
+    } else {
+        b.mat[b.nmat++] = (Mat){"qkv", @"linear_attn.in_proj_qkv", layer, 10240, H};
+        b.mat[b.nmat++] = (Mat){"z", @"linear_attn.in_proj_z", layer, 6144, H};
+        b.mat[b.nmat++] = (Mat){"b", @"linear_attn.in_proj_b", layer, 48, H};
+        b.mat[b.nmat++] = (Mat){"a", @"linear_attn.in_proj_a", layer, 48, H};
+    }
+    b.kind = !b.prev ? (b.full ? "none_full" : "none_linear")
+                     : is_full(p) ? (b.full ? "full_full" : "full_linear") : (b.full ? "linear_full" : "linear_linear");
+    return b;
+}
+
+static const Mat* mat(const Block* b, const char* name) {
+    for (int i = 0; i < b->nmat; i++)
+        if (!strcmp(b->mat[i].name, name)) return &b->mat[i];
+    return NULL;
+}
+static const Gamma* gam(const Block* b, const char* name) {
+    for (int i = 0; i < b->ng; i++)
+        if (!strcmp(b->g[i].name, name)) return &b->g[i];
+    return NULL;
+}
+
+// Row r of a 4-bit matrix as fp16 (scale * q + bias rounded once, as the GPU's dequant_q4 writes it)
+static void dequant_row(const Mat* w, int r, _Float16* out) {
+    const uint32_t* q = (const uint32_t*)tensor(w->layer, [w->tensor stringByAppendingString:@".weight"]) + (size_t)r * w->K / 8;
+    const uint16_t* s = (const uint16_t*)tensor(w->layer, [w->tensor stringByAppendingString:@".scales"]) + (size_t)r * w->K / 64;
+    const uint16_t* z = (const uint16_t*)tensor(w->layer, [w->tensor stringByAppendingString:@".biases"]) + (size_t)r * w->K / 64;
+    for (int i = 0; i < w->K; i++)
+        out[i] = (_Float16)(bf16(s[i / 64]) * (float)((q[i / 8] >> (4 * (i % 8))) & 15) + bf16(z[i / 64]));
+}
+
+typedef struct {
+    NSMutableString* m;
+    NSMutableData* blob;
+    Route route;
+    int S;
+    NSString *pt, *st, *pd, *dl;  // conv's constant arguments
+} Graph;
+
+static NSString* blobfile(size_t off) {
+    return [NSString stringWithFormat:@"BLOBFILE(path = string(\"@model_path/weights/weight.bin\"), offset = uint64(%zu))", off];
+}
+
+// conv of x [1, Cin, 1, S] with weight W [N, Cin / groups, 1, 1] -> [1, N, 1, S]
+static NSString* conv(Graph* g, NSString* W, NSString* x, int N, int groups) {
+    if (!g->pt) {
+        g->pt = cst(g->m, @"string", @"\"valid\"");
+        g->st = CI(g->m, 1, 1);
+        g->pd = CI(g->m, 0, 0, 0, 0);
+        g->dl = CI(g->m, 1, 1);
+    }
+    return op(g->m, T4(1, N, 1, g->S), @"conv", [NSString stringWithFormat:
+        @"dilations = %@, groups = %@, pad = %@, pad_type = %@, strides = %@, weight = %@, x = %@",
+        g->dl, cst(g->m, @"int32", [NSString stringWithFormat:@"%d", groups]), g->pd, g->pt, g->st, W, x]);
+}
+
+// y [1, N, 1, S] = w x for x [1, K, 1, S]; the route decides where w comes from
+static NSString* lin(Graph* g, const Mat* w, NSString* x) {
+    NSMutableString* m = g->m;
+    int N = w->N, K = w->K, S = g->S;
+    NSMutableArray* xs = [NSMutableArray array];
+    for (int ci = 0; ci < K; ci += 1024) {
+        int kp = MIN(1024, K - ci);
+        NSString* p = op(m, T4(1, kp, 1, S), @"slice_by_index",
+                         [NSString stringWithFormat:@"x = %@, begin = %@, end = %@", x, CI(m, 0, ci, 0, 0), CI(m, 1, ci + kp, 1, S)]);
+        [xs addObject:g->route == W_INPUT ? reshape(m, p, 2, (int[]){kp, S}) : p];
+    }
+    NSString* sums = nil;  // q4: x's 64-input block sums [1, K / 64, 1, S], for MLX's bias
+    if (g->route == W_Q4) {
+        void* p;
+        size_t off = blob_add(g->blob, 1, (size_t)K * 2, &p);
+        for (int i = 0; i < K; i++) ((_Float16*)p)[i] = 1;
+        NSString* ones = cst(m, T4(K / 64, 64, 1, 1), blobfile(off));
+        sums = conv(g, ones, x, K / 64, K / 64);
+    }
+    NSMutableArray* cols = [NSMutableArray array];
+    for (int co = 0; co < N; co += 4096) {
+        int np = MIN(4096, N - co);
+        NSString* acc = nil;
+        for (int k = 0; k * 1024 < K; k++) {
+            int ci = k * 1024, kp = MIN(1024, K - ci);
+            NSString* y;
+            if (g->route == W_INPUT) {
+                NSString* wp = op(m, T2(np, kp), @"slice_by_index", [NSString stringWithFormat:@"x = w_%s, begin = %@, end = %@",
+                                  w->name, CI(m, co, ci), CI(m, co + np, ci + kp)]);
+                y = matmul(m, wp, xs[k], np, S);
+            } else if (g->route == W_FP16) {
+                void* p;
+                size_t off = blob_add(g->blob, 1, (size_t)np * kp * 2, &p);
+                _Float16* row = malloc((size_t)w->K * 2);
+                for (int r = 0; r < np; r++) {
+                    dequant_row(w, co + r, row);
+                    memcpy((_Float16*)p + (size_t)r * kp, row + ci, (size_t)kp * 2);
+                }
+                free(row);
+                y = conv(g, cst(m, T4(np, kp, 1, 1), blobfile(off)), xs[k], np, 1);
+            } else {
+                // exact MLX 4-bit: each 64-input block of a row is a row of a grouped conv (uint4 data as stored,
+                // its fp16 scale per row), then the blocks are summed
+                int G = kp / 64;
+                const uint8_t* q = tensor(w->layer, [w->tensor stringByAppendingString:@".weight"]);
+                const uint16_t* s = tensor(w->layer, [w->tensor stringByAppendingString:@".scales"]);
+                void *pd, *ps;
+                size_t od = blob_add(g->blob, 11, (size_t)G * np * 32, &pd), os = blob_add(g->blob, 1, (size_t)G * np * 2, &ps);
+                for (int b = 0; b < G; b++)
+                    for (int r = 0; r < np; r++) {
+                        memcpy((uint8_t*)pd + ((size_t)b * np + r) * 32, q + (size_t)(co + r) * K / 2 + (ci / 64 + b) * 32, 32);
+                        ((_Float16*)ps)[(size_t)b * np + r] = (_Float16)bf16(s[(size_t)(co + r) * K / 64 + ci / 64 + b]);
+                    }
+                NSString* W = op(m, T4(G * np, 64, 1, 1), @"constexpr_blockwise_shift_scale", [NSString stringWithFormat:
+                    @"data = tensor<uint4, [%d, 64, 1, 1]>(%@), scale = %@(%@)", G * np, blobfile(od),
+                    T4(G * np, 1, 1, 1), blobfile(os)]);
+                NSString* parts = reshape(m, conv(g, W, xs[k], G * np, G), 4, (int[]){1, G, np, S});
+                y = reshape(m, op(m, T4(1, 1, np, S), @"reduce_sum", [NSString stringWithFormat:@"x = %@, axes = %@, keep_dims = %@",
+                                  parts, CI(m, 1), cst(m, @"bool", @"true")]), 4, (int[]){1, np, 1, S});
+            }
+            acc = acc ? op(m, g->route == W_INPUT ? T2(np, S) : T4(1, np, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", acc, y]) : y;
+        }
+        if (g->route == W_Q4) {  // + bias: sum over blocks b of bias[o, b] * (sum of x over block b)
+            const uint16_t* z = tensor(w->layer, [w->tensor stringByAppendingString:@".biases"]);
+            void* p;
+            size_t off = blob_add(g->blob, 1, (size_t)np * (K / 64) * 2, &p);
+            for (size_t i = 0; i < (size_t)np * (K / 64); i++) ((_Float16*)p)[i] = (_Float16)bf16(z[(size_t)co * (K / 64) + i]);
+            NSString* bias = conv(g, cst(m, T4(np, K / 64, 1, 1), blobfile(off)), sums, np, 1);
+            acc = op(m, T4(1, np, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", acc, bias]);
+        }
+        [cols addObject:acc];
+    }
+    bool two_d = g->route == W_INPUT;
+    NSString* y = cols.count == 1 ? cols[0] : op(m, two_d ? T2(N, S) : T4(1, N, 1, S), @"concat", [NSString stringWithFormat:
+        @"axis = %@, interleave = %@, values = (%@)", cst(m, @"int32", two_d ? @"0" : @"1"), cst(m, @"bool", @"false"),
+        [cols componentsJoinedByString:@", "]]);
+    return two_d ? reshape(m, y, 4, (int[]){1, N, 1, S}) : y;
+}
+
+// A norm scale: an input g_<name> (weights-as-inputs) or a baked fp16 const; [1, C, 1, 1], or [1, 1, C, 1] per head
+static NSString* gamma_of(Graph* g, const Gamma* gm) {
+    if (g->route == W_INPUT) return [NSString stringWithFormat:@"g_%s", gm->name];
+    void* p;
+    size_t off = blob_add(g->blob, 1, (size_t)gm->C * 2, &p);
+    const uint16_t* v = tensor(gm->layer, gm->tensor);
+    for (int i = 0; i < gm->C; i++) ((_Float16*)p)[i] = (_Float16)bf16(v[i]);
+    return cst(g->m, gm->head ? T4(1, 1, gm->C, 1) : T4(1, gm->C, 1, 1), blobfile(off));
+}
+
+// RMSNorm over axis `axis` of x [d0, d1, d2, d3] as layer_norm over [x, -x] (mean 0: no fp16 x^2 overflow), times gamma
+static NSString* rms(Graph* g, NSString* x, const int* d, int axis, NSString* gamma, NSString* out) {
+    NSMutableString* m = g->m;
+    int d2[4] = {d[0], d[1], d[2], d[3]};
+    d2[axis] *= 2;
+    NSString* neg = op(m, T(4, d), @"mul", [NSString stringWithFormat:@"x = %@, y = %@", x, cst(m, @"fp16", @"-0x1p+0")]);
+    NSString* both = op(m, T(4, d2), @"concat", [NSString stringWithFormat:@"axis = %@, interleave = %@, values = (%@, %@)",
+                        cst(m, @"int32", [NSString stringWithFormat:@"%d", axis]), cst(m, @"bool", @"false"), x, neg]);
+    NSString* n = op(m, T(4, d2), @"layer_norm", [NSString stringWithFormat:@"axes = %@, epsilon = %@, x = %@",
+                     CI(m, axis), cst(m, @"fp16", @"0x1.1p-20"), both]);
+    NSString* half = op(m, T(4, d), @"slice_by_index", [NSString stringWithFormat:@"x = %@, begin = %@, end = %@", n,
+                        CI(m, 0, 0, 0, 0), cints(m, 4, d)]);
+    return opv(m, out ? out : fresh(), T(4, d), @"mul", [NSString stringWithFormat:@"x = %@, y = %@", half, gamma]);
+}
+
+// The block's MIL text; baked weights go into blob
+static NSString* block_mil(const Block* b, int S, Route route, NSMutableData* blob) {
+    Graph G = {mil_begin(), blob, route, S}, *g = &G;
+    NSMutableString* m = g->m;
+    NSMutableArray* args = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"%@ x", T4(1, H, 1, S)]];
+    if (b->prev) [args addObject:[NSString stringWithFormat:@"%@ o", T4(1, mat(b, "o")->K, 1, S)]];
+    if (route == W_INPUT) {
+        for (int i = 0; i < b->nmat; i++) [args addObject:[NSString stringWithFormat:@"%@ w_%s", T2(b->mat[i].N, b->mat[i].K), b->mat[i].name]];
+        for (int i = 0; i < b->ng; i++)
+            [args addObject:[NSString stringWithFormat:@"%@ g_%s", b->g[i].head ? T4(1, 1, b->g[i].C, 1) : T4(1, b->g[i].C, 1, 1), b->g[i].name]];
+    }
+    [m appendFormat:@"    func main<ios18>(%@) {\n", [args componentsJoinedByString:@", "]];
+    NSMutableArray* outs = [NSMutableArray array];
+    NSString* x = @"x";
+    const int dH[4] = {1, H, 1, S};
+    if (b->prev) {
+        NSString* h = op(m, T4(1, H, 1, S), @"add", [NSString stringWithFormat:@"x = x, y = %@", lin(g, mat(b, "o"), @"o")]);
+        NSString* hn = rms(g, h, dH, 1, gamma_of(g, gam(b, "post")), nil);
+        NSString* act = op(m, T4(1, INTER, 1, S), @"mul", [NSString stringWithFormat:@"x = %@, y = %@",
+                           op(m, T4(1, INTER, 1, S), @"silu", [NSString stringWithFormat:@"x = %@", lin(g, mat(b, "gate"), hn)]),
+                           lin(g, mat(b, "up"), hn)]);
+        x = opv(m, @"out_x", T4(1, H, 1, S), @"add", [NSString stringWithFormat:@"x = %@, y = %@", h, lin(g, mat(b, "down"), act)]);
+        [outs addObject:x];
+    }
+    NSString* xn = rms(g, x, dH, 1, gamma_of(g, gam(b, "in")), nil);
+    if (b->full) {
+        // q_proj gives each head's q then its gate: [1, NH, 2 HD, S], split on axis 2; q and k get a per-head RMSNorm
+        NSString* qg = reshape(m, lin(g, mat(b, "q"), xn), 4, (int[]){1, NH, 2 * HD, S});
+        NSString* q = op(m, T4(1, NH, HD, S), @"slice_by_index", [NSString stringWithFormat:@"x = %@, begin = %@, end = %@", qg, CI(m, 0, 0, 0, 0), CI(m, 1, NH, HD, S)]);
+        NSString* gt = op(m, T4(1, NH, HD, S), @"slice_by_index", [NSString stringWithFormat:@"x = %@, begin = %@, end = %@", qg, CI(m, 0, 0, HD, 0), CI(m, 1, NH, 2 * HD, S)]);
+        NSString* qn = rms(g, q, (int[]){1, NH, HD, S}, 2, gamma_of(g, gam(b, "q")), nil);
+        [outs addObject:opv(m, @"out_q", T4(1, NH * HD, 1, S), @"reshape", [NSString stringWithFormat:@"x = %@, shape = %@", qn, CI(m, 1, NH * HD, 1, S)])];
+        [outs addObject:opv(m, @"out_gate", T4(1, NH * HD, 1, S), @"reshape", [NSString stringWithFormat:@"x = %@, shape = %@", gt, CI(m, 1, NH * HD, 1, S)])];
+        NSString* k = reshape(m, lin(g, mat(b, "k"), xn), 4, (int[]){1, NKV, HD, S});
+        NSString* kn = rms(g, k, (int[]){1, NKV, HD, S}, 2, gamma_of(g, gam(b, "k")), nil);
+        [outs addObject:opv(m, @"out_k", T4(1, NKV * HD, 1, S), @"reshape", [NSString stringWithFormat:@"x = %@, shape = %@", kn, CI(m, 1, NKV * HD, 1, S)])];
+        NSString* v = lin(g, mat(b, "v"), xn);
+        [outs addObject:opv(m, @"out_v", T4(1, NKV * HD, 1, S), @"identity", [NSString stringWithFormat:@"x = %@", v])];
+    } else {
+        for (int i = 0; i < b->nmat; i++) {
+            const Mat* w = &b->mat[i];
+            if (b->prev && i < 4) continue;  // o, gate, up, down
+            [outs addObject:opv(m, [NSString stringWithFormat:@"out_%s", w->name], T4(1, w->N, 1, S), @"identity",
+                                [NSString stringWithFormat:@"x = %@", lin(g, w, xn)])];
+        }
+    }
+    [m appendFormat:@"    } -> (%@);\n}\n", [outs componentsJoinedByString:@", "]];
+    return m;
+}
+
+// ---- block runs ----
+
+static uint64_t g_rng = 0x9E3779B97F4A7C15;
+static float frand(void) {  // deterministic [-1, 1): the same inputs in every run and route
+    g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17;
+    return (float)(g_rng >> 40) / (float)(1 << 23) - 1.0f;
+}
+
+static int cmpd(const void* a, const void* b) { double x = *(double*)a, y = *(double*)b; return (x > y) - (x < y); }
+
+// Core ML's block (ane.py build) on the same inputs: x / o from the dense [C][S] activations, weights dequantized as
+// the GPU does, gammas as fp16. Fills outs[name] = dense [C][S] (transposed from Core ML's [S, C]).
+static NSDictionary* coreml_outputs(const Block* b, int S, const float* x, const float* o) {
+    NSString* dir = [NSString stringWithFormat:@"%@/shared_S%d/%s", COREML, S, b->kind];
+    MLModelConfiguration* config = [MLModelConfiguration new];
+    config.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+    NSError* e = nil;
+    double t0 = now_ms();
+    MLModel* model = [MLModel modelWithContentsOfURL:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"model.mlmodelc"]] configuration:config error:&e];
+    if (!model) { fprintf(stderr, "Core ML %s: %s\n", dir.UTF8String, e.description.UTF8String); return nil; }
+    printf("  Core ML load %.0f ms\n", now_ms() - t0);
+    NSMutableDictionary* feats = [NSMutableDictionary dictionary];
+    NSDictionary* inputs = model.modelDescription.inputDescriptionsByName;
+    for (NSString* name in inputs) {
+        NSArray* shape = ((MLFeatureDescription*)inputs[name]).multiArrayConstraint.shape;
+        int rows = [shape[0] intValue], cols = [shape[1] intValue];
+        MLMultiArray* a = [[MLMultiArray alloc] initWithShape:shape dataType:MLMultiArrayDataTypeFloat16 error:&e];
+        _Float16* p = a.dataPointer;
+        size_t rs = [a.strides[0] unsignedLongValue];
+        const char* n = name.UTF8String;
+        if (!strcmp(n, "x") || !strcmp(n, "o")) {
+            const float* v = n[0] == 'x' ? x : o;
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++) p[r * rs + c] = (_Float16)v[(size_t)c * S + r];
+        } else if (n[0] == 'w') {
+            for (int r = 0; r < rows; r++) dequant_row(mat(b, n + 2), r, p + r * rs);
+        } else {
+            const Gamma* gm = gam(b, n + 2);
+            const uint16_t* v = tensor(gm->layer, gm->tensor);
+            for (int c = 0; c < cols; c++) p[c] = (_Float16)bf16(v[c]);
+        }
+        feats[name] = a;
+    }
+    MLDictionaryFeatureProvider* in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:feats error:&e];
+    t0 = now_ms();
+    id<MLFeatureProvider> res = [model predictionFromFeatures:in error:&e];
+    if (!res) { fprintf(stderr, "Core ML predict: %s\n", e.description.UTF8String); return nil; }
+    printf("  Core ML first predict %.0f ms\n", now_ms() - t0);
+    NSDictionary* io = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"io.json"]] options:0 error:nil][@"outputs"];
+    NSMutableDictionary* outs = [NSMutableDictionary dictionary];
+    for (NSString* name in io) {
+        MLMultiArray* a = [res featureValueForName:name].multiArrayValue;
+        int rows = [a.shape[0] intValue], cols = [a.shape[1] intValue];
+        size_t rs = [a.strides[0] unsignedLongValue];
+        NSMutableData* d = [NSMutableData dataWithLength:(size_t)rows * cols * 4];
+        float* v = d.mutableBytes;
+        const _Float16* p = a.dataPointer;
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++) v[(size_t)c * rows + r] = (float)p[r * rs + c];
+        outs[io[name]] = d;
+    }
+    return outs;
+}
+
+// One block: build its MIL (route), compile + load, fill inputs (the same in every run), time `iters` evals, then
+// compare each output with Core ML's (compare) and with the saved outputs of the fp16-baked route (q4).
+static int run_block(int layer, int S, Route route, bool compare, int iters) {
+    if (!weights_open()) { fprintf(stderr, "no weights cache at %s\n", WEIGHTS.UTF8String); return 1; }
+    Block b = block_of(layer);
+    double flops = 0;
+    for (int i = 0; i < b.nmat; i++) flops += 2.0 * b.mat[i].N * b.mat[i].K * S;
+    NSMutableData* blob = [NSMutableData data];
+    double t0 = now_ms();
+    NSString* mil;
+    @autoreleasepool { mil = block_mil(&b, S, route, blob); }
+    printf("%s S=%d %s (layer %d): MIL %zu KB, blob %.1f MB, built in %.0f ms\n", b.kind, S, kRoute[route], layer,
+           mil.length / 1024, blob.length / 1e6, now_ms() - t0);
+    fflush(stdout);
+    Ane* k = ane_load(mil, blob);
+    if (!k) return 1;
+    blob = nil;
+    printf("  compile %.0f ms, load %.0f ms, %d inputs, %d outputs\n", k->compile_ms, k->load_ms, k->nin, k->nout);
+    g_rng = 0x9E3779B97F4A7C15;
+    float* x = malloc((size_t)H * S * 4);
+    float* o = malloc((size_t)ODIM * S * 4);
+    for (size_t i = 0; i < (size_t)H * S; i++) x[i] = frand();
+    for (size_t i = 0; i < (size_t)ODIM * S; i++) o[i] = frand();
+    if (!ane_put(k, "x", x) || (b.prev && !ane_put(k, "o", o))) { fprintf(stderr, "no input x / o\n"); return 1; }
+    if (route == W_INPUT) {
+        for (int i = 0; i < b.nmat; i++) {
+            int j = ane_find(k->in_attr, k->nin, [NSString stringWithFormat:@"w_%s", b.mat[i].name].UTF8String);
+            if (j < 0) { fprintf(stderr, "no input w_%s\n", b.mat[i].name); return 1; }
+            uint8_t* base = IOSurfaceGetBaseAddress(k->in[j]);
+            for (int r = 0; r < b.mat[i].N; r++) dequant_row(&b.mat[i], r, (_Float16*)(base + ane_offset(k->in_attr[j], 0, r, 0)));
+        }
+        for (int i = 0; i < b.ng; i++) {
+            float* v = malloc(b.g[i].C * 4);
+            const uint16_t* p = tensor(b.g[i].layer, b.g[i].tensor);
+            for (int c = 0; c < b.g[i].C; c++) v[c] = bf16(p[c]);
+            bool ok = ane_put(k, [NSString stringWithFormat:@"g_%s", b.g[i].name].UTF8String, v);
+            free(v);
+            if (!ok) { fprintf(stderr, "no input g_%s\n", b.g[i].name); return 1; }
+        }
+    }
+    double t[64];
+    iters = MIN(iters, 61);
+    for (int it = 0; it < 3 + iters; it++) {
+        double t1 = now_ms();
+        if (!ane_eval(k)) return 1;
+        if (it >= 3) t[it - 3] = now_ms() - t1;
+    }
+    qsort(t, iters, sizeof(double), cmpd);
+    printf("  eval %.2f ms (median of %d, min %.2f), %.2f TFLOPS\n", t[iters / 2], iters, t[0], flops / t[iters / 2] / 1e9);
+    fflush(stdout);
+    NSDictionary* ref = compare ? coreml_outputs(&b, S, x, o) : nil;
+    int bad = compare && !ref;
+    for (int i = 0; i < k->nout; i++) {
+        NSString* name = [k->out_attr[i][@"Name"] stringByReplacingOccurrencesOfString:@"@output" withString:@""];
+        NSString* field = [name substringFromIndex:4];
+        size_t n = [k->out_attr[i][@"Channels"] unsignedLongValue] * [k->out_attr[i][@"Width"] unsignedLongValue];
+        NSMutableData* got = [NSMutableData dataWithLength:n * 4];
+        ane_get(k, name.UTF8String, got.mutableBytes);
+        NSString* save = [NSString stringWithFormat:@"/Volumes/T5/cache/mllm/ane-a1/out_%s_S%d_%s_%@.bin", b.kind, S, kRoute[route], field];
+        [got writeToFile:save atomically:NO];
+        printf("  %-5s", field.UTF8String);
+        if (ref[field]) {  // the same graph, lowered the same: any difference fails
+            double e = rel_err(got.bytes, [ref[field] bytes], n), c = cosine(got.bytes, [ref[field] bytes], n);
+            printf("  vs Core ML: rel err %.2e cos %.6f%s", e, c, e > 0 ? "  FAIL (not bit-identical)" : "");
+            bad |= e > 0;
+        } else if (compare) {
+            printf("  FAIL: no Core ML output for it");
+            bad = 1;
+        }
+        if (route == W_Q4) {
+            NSData* f = [NSData dataWithContentsOfFile:[save stringByReplacingOccurrencesOfString:@"_q4_" withString:@"_fp16_"]];
+            if (f.length == n * 4) printf("  vs fp16 baked: rel err %.2e cos %.6f", rel_err(got.bytes, f.bytes, n), cosine(got.bytes, f.bytes, n));
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+    free(x); free(o);
+    ane_free(k);
+    return bad;
+}
+
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "multi")) return multi();
+        if (argc > 4 && !strcmp(argv[1], "block")) {  // block S route layer... [-c] [-n iters]
+            int S = atoi(argv[2]), bad = 0, iters = 11;
+            Route r = !strcmp(argv[3], "fp16") ? W_FP16 : !strcmp(argv[3], "q4") ? W_Q4 : W_INPUT;
+            bool compare = false;
+            for (int i = 4; i < argc; i++) {
+                if (!strcmp(argv[i], "-c")) compare = true;
+                else if (!strcmp(argv[i], "-n")) iters = atoi(argv[++i]);
+            }
+            for (int i = 4; i < argc; i++) {
+                if (!strcmp(argv[i], "-n")) i++;
+                else if (strcmp(argv[i], "-c")) bad |= run_block(atoi(argv[i]), S, r, compare, iters);
+            }
+            return bad;
+        }
         fprintf(stderr, "usage: see the header\n");
         return 2;
     }

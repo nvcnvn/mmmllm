@@ -321,10 +321,12 @@ All timings under the heavy lock (`/Volumes/T5/cache/heavy`), 27B runs one at a 
   packing that works, with its cost. Done: works unpacked
   (`tools/ane_block.m multi`: 3 inputs, 3 outputs, rel err ≤ 6.6e-4 vs CPU over 3 runs); 0x1D was surface sizing. Bind by name:
   the load reply sorts inputs and outputs by name.
-- [ ] **27B block, weights as inputs, through the private framework.** MIL text generated in C++ (a port of `_build`'s
+- [x] **27B block, weights as inputs, through the private framework.** MIL text generated in C++ (a port of `_build`'s
   graph: same pieces, RMSNorm as layer_norm over [x, -x], same outputs) for the 4 kinds at S 512 / 1024, Qwen3.6-27B
   shapes. **Check:** on the same random inputs, output vs the Core ML block from `ane.py build` (max rel err and cos
-  per output, fp16-level); time per block vs 47.4 / 82.5 ms at S 512 / 1024.
+  per output, fp16-level); time per block vs 47.4 / 82.5 ms at S 512 / 1024. Done (`tools/ane_block.m block`): all 4 kinds x
+  2 sizes bit-identical to Core ML (rel err 0, cos 1); 46.8-47.5 / 83.3-84.4 ms at S 512 / 1024 vs Core ML's
+  82.1-82.4 ms at 1024 for the same block in the same process (review): ~9.4 TFLOPS either way.
 - [ ] **Same block, baked fp16 weights** (the ceiling for this graph; one layer's ~730 MiB). **Check:** time; ANE
   wired memory per layer (`footprint` / `vmmap` of the process and `aned`).
 - [ ] **Exact MLX 4-bit, baked.** The compiler takes only per-row scales: each 64-input block becomes a row of a

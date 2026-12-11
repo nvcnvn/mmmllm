@@ -51,6 +51,31 @@ with 3 IOSurface inputs (two [1, 256, 1, 64] activations and a 2-D [384, 256] we
 - A 2-D [H, W] tensor is one plane (Channels 1, Height H, RowStride = W × 2 rounded up to 64); a [1, C, 1, S] one is
   C planes of `PlaneStride` bytes. Element (c, h, w) sits at c·PlaneStride + h·RowStride + 2w.
 
+## The 27B block (target-qwen4.md §A1)
+
+`tools/ane_block.m block S input|fp16|q4 LAYER...` builds the dense block of `py/mmmllm/ane.py` (`_build`'s graph:
+o_proj + residual, RMSNorm as layer_norm over [x, -x], FFN, norm, the layer's projections; Cin ≤ 1024 × Cout ≤ 4096
+pieces) as MIL text in C, from the real Qwen3.6-27B weights in the engine's weights cache, with activations in the
+ANE's [1, C, 1, S] layout. Layers 0 / 1 / 3 / 4 are the kinds none_linear / linear_linear / linear_full /
+full_linear. Inputs: the same deterministic random x and o in every run; weights dequantized from MLX 4-bit to fp16
+as the GPU does. `-c` runs Core ML's block (from `ane.py build`) on the same inputs and compares every output.
+
+| Block, S | weights as inputs (private) | Core ML, these ane.py blocks |
+|---|---|---|
+| none_linear, 512 / 1024 | 10.8 / 18.9 ms | |
+| linear_linear, 512 / 1024 | 46.8 / 83.3 ms (8.4 / 9.4 TFLOPS) | |
+| linear_full, 512 / 1024 | 47.5 / 84.4 ms | 82.1-82.4 ms at S 1024 |
+| full_linear, 512 / 1024 | 47.0 / 83.3 ms | |
+| compile (first, in-memory) | 0.9-1.4 s none_linear, 5.5-7.7 s the others | |
+
+- Every output of all 8 blocks is **bit-identical** to Core ML's (rel err 0, cos 1.000000), although Core ML's graph
+  is [S, C] matmuls with `transpose_y` and this one is [1, C, 1, S] with W·X: the compiler lowers both the same.
+- The Core ML number is the review's: the same `ane.py` block, timed in the same process the way `src/ane.mm` runs it
+  (IOSurface-backed inputs and output backings), 82.1-82.4 ms at S 1024; the review re-ran this route at 83.4 / 84.5
+  ms. (The 47.4 / 82.5 ms quoted in target-qwen4.md is older: 2026-11-25, `tools/ane_layer.py`, random weights.)
+- Same speed as Core ML (within ~2%): with weights as inputs the block is the graph's own limit (~9.4 TFLOPS of 17.8), not Core
+  ML's overhead. The private framework alone buys nothing here.
+
 ## Gotchas
 - Blob chunk headers need the size and absolute data offset (MILBlob v2: u32 0xDEADBEEF, u32 dtype 1 fp16 / 4 int8 /
   8 int4 / 11 uint4, u64 bytes, u64 offset). maderix/ANE's blobs leave them out and the compiler then reads the
